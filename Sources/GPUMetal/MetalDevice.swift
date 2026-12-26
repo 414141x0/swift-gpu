@@ -122,7 +122,12 @@ public final class MetalDevice: GPUDevice {
         if draw.instanceCount == 0 || draw.vertexCount == 0 { return }
         encoder.setRenderPipelineState(pipeline)
         for b in draw.buffers { encoder.useResource(try buffers.find(b.id), usage: .read, stages: [.vertex, .fragment]) }
-        for t in draw.textures { encoder.useResource(try textures.find(t.id).texture, usage: .read, stages: .fragment) }
+        for (i, t) in draw.textures.enumerated() {
+            let texture = try textures.find(t.id).texture
+            encoder.useResource(texture, usage: .read, stages: .fragment)
+            // For devices without addresses of textures, such as the simulators.
+            if i < 31 { encoder.setFragmentTexture(texture, index: i) }
+        }
         // Metal copies the arguments, `count` bytes of the array.
         bytes.withUnsafeBytes { from in
             guard let start = from.baseAddress else { return }
@@ -132,8 +137,8 @@ public final class MetalDevice: GPUDevice {
         encoder.drawPrimitives(type: draw.shape == .triangles ? .triangle : .triangleStrip, vertexStart: 0, vertexCount: draw.vertexCount, instanceCount: draw.instanceCount)
     }
 
-    public func submit(_ passes: [GPUPass]) throws(GPUError) -> GPUTicket {
-        guard let commands = queue.makeCommandBuffer() else { throw .failed }
+    /// Adds passes to a command buffer of yours, before what you add yourself.
+    public func encode(_ passes: [GPUPass], into commands: any MTLCommandBuffer) throws(GPUError) {
         for p in passes {
             let d = MTLRenderPassDescriptor()
             guard let color = d.colorAttachments[0] else { throw .failed }
@@ -146,6 +151,11 @@ public final class MetalDevice: GPUDevice {
             defer { encoder.endEncoding() }
             for draw in p.draws { try encode(draw, into: encoder) }
         }
+    }
+
+    public func submit(_ passes: [GPUPass]) throws(GPUError) -> GPUTicket {
+        guard let commands = queue.makeCommandBuffer() else { throw .failed }
+        try encode(passes, into: commands)
         commands.commit()
         submitted += 1
         pending.append((submitted, commands))
