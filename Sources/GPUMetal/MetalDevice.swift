@@ -1,4 +1,5 @@
 #if canImport(Metal)
+import CMetalBytes
 public import GPU
 public import Metal
 
@@ -48,12 +49,7 @@ public final class MetalDevice: GPUDevice {
     }
 
     public func write(_ bytes: RawSpan, to buffer: GPUBuffer, at offset: Int = 0) throws(GPUError) {
-        let to = try buffers.find(buffer.id)
-        guard offset >= 0, bytes.byteCount <= to.length, offset <= to.length - bytes.byteCount else { throw .badHandle }
-        // Metal gives buffers only as pointers. The range written is inside the buffer: checked above.
-        bytes.withUnsafeBytes { from in
-            if let start = from.baseAddress { unsafe to.contents().advanced(by: offset).copyMemory(from: start, byteCount: from.count) }
-        }
+        guard metal_write(try buffers.find(buffer.id), offset, bytes) else { throw .badHandle }
     }
 
     public func release(_ buffer: GPUBuffer) { buffers.remove(buffer.id) }
@@ -69,28 +65,22 @@ public final class MetalDevice: GPUDevice {
     }
 
     public func write(_ pixels: Span<UInt8>, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError) {
-        let (to, format) = try textures.find(texture.id), row = width * format.bytesPerPixel
-        guard x >= 0, y >= 0, width > 0, height > 0, x <= to.width - width, y <= to.height - height,
-              bytesPerRow >= row, pixels.count >= (height - 1) * bytesPerRow + row else { throw .badHandle }
-        // Metal reads `height` rows of `row` bytes, `bytesPerRow` apart: all inside `pixels`, as checked above.
-        pixels.withUnsafeBytes { from in
-            if let start = from.baseAddress { unsafe to.replace(region: MTLRegionMake2D(x, y, width, height), mipmapLevel: 0, withBytes: start, bytesPerRow: bytesPerRow) }
-        }
+        let (to, format) = try textures.find(texture.id)
+        guard metal_replace(to, x, y, width, height, format.bytesPerPixel, bytesPerRow, pixels.bytes) else { throw .badHandle }
     }
 
     public func pixels(of texture: GPUTexture) throws(GPUError) -> [UInt8] {
-        let (from, format) = try textures.find(texture.id), row = from.width * format.bytesPerPixel
-        var out = [UInt8](repeating: 0, count: row * from.height)
-        // `out` has room for exactly all rows of the texture.
-        out.withUnsafeMutableBytes { to in
-            if let start = to.baseAddress { unsafe from.getBytes(start, bytesPerRow: row, from: MTLRegionMake2D(0, 0, from.width, from.height), mipmapLevel: 0) }
+        let (from, format) = try textures.find(texture.id)
+        var out = [UInt8](repeating: 0, count: from.width * from.height * format.bytesPerPixel)
+        do {
+            var span = out.mutableSpan, bytes = span.mutableBytes
+            guard metal_read(from, format.bytesPerPixel, &bytes) else { throw GPUError.failed }
         }
         return out
     }
 
     public func address(of texture: GPUTexture) throws(GPUError) -> GPUAddress {
-        // The address is all there is in an `MTLResourceID`, and the only way to it is through its bytes.
-        withUnsafeBytes(of: try textures.find(texture.id).texture.gpuResourceID) { GPUAddress(rawValue: unsafe $0.load(as: UInt64.self)) }
+        GPUAddress(rawValue: metal_address(try textures.find(texture.id).texture))
     }
 
     public func release(_ texture: GPUTexture) { textures.remove(texture.id) }
@@ -128,12 +118,7 @@ public final class MetalDevice: GPUDevice {
             // For devices without addresses of textures, such as the simulators.
             if i < 31 { encoder.setFragmentTexture(texture, index: i) }
         }
-        // Metal copies the arguments, `count` bytes of the array.
-        bytes.withUnsafeBytes { from in
-            guard let start = from.baseAddress else { return }
-            unsafe encoder.setVertexBytes(start, length: from.count, index: 0)
-            unsafe encoder.setFragmentBytes(start, length: from.count, index: 0)
-        }
+        if !bytes.isEmpty { guard metal_set_arguments(encoder, bytes.span.bytes) else { throw .failed } }
         encoder.drawPrimitives(type: draw.shape == .triangles ? .triangle : .triangleStrip, vertexStart: 0, vertexCount: draw.vertexCount, instanceCount: draw.instanceCount)
     }
 

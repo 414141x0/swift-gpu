@@ -1,0 +1,5 @@
+module CMetalBytes {
+    header "bytes.h"
+    link framework "Metal"
+    export *
+}

@@ -13,7 +13,9 @@ let package = Package(
     ],
     targets: [
         .target(name: "GPU", swiftSettings: settings),
-        .target(name: "GPUMetal", dependencies: ["GPU"], swiftSettings: settings),
+        // The header says how large everything is, so that Swift needs no pointers.
+        .systemLibrary(name: "CMetalBytes"),
+        .target(name: "GPUMetal", dependencies: ["GPU", "CMetalBytes"], swiftSettings: settings + [.enableExperimentalFeature("SafeInteropWrappers")]),
         .testTarget(name: "GPUTests", dependencies: ["GPU", "GPUMetal"], swiftSettings: settings),
     ]
 )

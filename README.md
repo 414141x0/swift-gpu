@@ -32,7 +32,7 @@ It draws triangles; it doesn't do compute or depth yet. Another device is a type
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-gpu.git", from: "0.2.0")
+.package(url: "https://github.com/414141x0/swift-gpu.git", from: "0.3.0")
 ```
 
 and `.product(name: "GPU", package: "swift-gpu")` and `"GPUMetal"` to the target. Needs Swift 6.4.
