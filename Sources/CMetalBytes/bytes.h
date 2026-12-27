@@ -58,6 +58,12 @@ static inline bool metal_set_job_arguments(id<MTLComputeCommandEncoder> _Nonnull
     [to setBytes:bytes length:(NSUInteger)n atIndex:0];
     return true;
 }
+/// Bytes of a buffer, from a place on. They are only there as long as `owner`, which has nothing else to do with them: the buffer must stay as long.
+static inline void *_Nonnull __sized_by(n) metal_contents(const void *_Nonnull __sized_by(one) owner __lifetimebound, long one, id<MTLBuffer> _Nonnull of, long offset, long n) {
+    long size = (long)of.length;
+    if (offset < 0 || n < 0 || n > size || offset > size - n) __builtin_trap();
+    return (char *)of.contents + offset;
+}
 /// The number by which shaders know a texture.
 static inline uint64_t metal_address(id<MTLTexture> _Nonnull t) { return t.gpuResourceID._impl; }
 #endif

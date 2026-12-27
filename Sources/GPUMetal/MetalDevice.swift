@@ -1,80 +1,143 @@
+// GPUMetal/MetalDevice.swift
+// The GPU of an Apple device.
+
 #if canImport(Metal)
 import CMetalBytes
 public import GPU
+#if canImport(IOSurface)
+public import IOSurface
+#endif
 public import Metal
 
 /// The GPU of an Apple device.
 ///
-/// Shaders are written in the Metal Shading Language. Both functions of a pipeline get the arguments of a draw as `constant Arguments& [[buffer(0)]]`,
+/// Shaders are written in the Metal Shading Language. Both functions of a pipeline get the arguments of a draw as `constant Arguments &a [[buffer(0)]]`,
 /// and so does a kernel. Which time it runs is its `uint3 [[thread_position_in_grid]]`.
+///
+/// All that it has made may be read and written by every shader, so nobody has to list what a draw needs.
 public final class MetalDevice: GPUDevice {
-    /// What handles stand for, by their number. Numbers of what was released are given out again.
-    private struct Table<Element> {
-        private var slots: [Element?] = [], free: [Int] = []
-        mutating func insert(_ e: Element) -> UInt32 {
-            if let i = free.popLast() { slots[i] = e; return UInt32(i) }
-            slots.append(e)
-            return UInt32(slots.count - 1)
-        }
-        mutating func remove(_ id: UInt32) {
-            if Int(id) < slots.count, slots[Int(id)] != nil { slots[Int(id)] = nil; free.append(Int(id)) }
-        }
-        func find(_ id: UInt32) throws(GPUError) -> Element {
-            guard Int(id) < slots.count, let e = slots[Int(id)] else { throw .badHandle }
-            return e
-        }
-    }
-
     public let device: any MTLDevice
     private let queue: any MTLCommandQueue
-    private var buffers = Table<any MTLBuffer>()
-    private var textures = Table<(texture: any MTLTexture, format: GPUPixelFormat)>()
-    private var pipelines = Table<any MTLRenderPipelineState>()
-    private var kernels = Table<any MTLComputePipelineState>()
+    /// Everything that shaders may look at. `nil` in simulators: there, Metal wants to be told anew each time, and keeps the order by itself.
+    private let resident: (any MTLResidencySet)?
+    private var isNew = false
+    var buffers = Table<any MTLBuffer>(), textures = Table<(texture: any MTLTexture, format: GPUPixelFormat)>()
+    var pipelines = Table<Pipeline>(), kernels = Table<Kernel>()
+    /// Whether shaders find textures by their numbers. They don't in simulators.
+    let hasAddresses: Bool
+
+    /// Whether passes have to be told what to wait for.
+    var hasBarriers: Bool { resident != nil }
+
     private var submitted: UInt64 = 0
+    private let progress = Progress()
     private var pending: [(ticket: UInt64, commands: any MTLCommandBuffer)] = []
-    public private(set) var lastDuration = 0.0
+    /// What was released while the GPU may have worked with it.
+    private var released: [(ticket: UInt64, object: any MTLAllocation)] = []
+    private var temporaries = Temporaries()
 
     /// - Parameter device: The one the system prefers, unless told otherwise.
     public init(_ device: (any MTLDevice)? = nil) throws(GPUError) {
         guard let device = device ?? MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { throw .unavailable }
-        self.device = device
-        self.queue = queue
+        self.device = device; self.queue = queue
+        #if targetEnvironment(simulator)
+        resident = nil; hasAddresses = false
+        #else
+        resident = try? device.makeResidencySet(descriptor: MTLResidencySetDescriptor())
+        if let resident { queue.addResidencySet(resident) }
+        hasAddresses = true
+        #endif
     }
+    public var lastDuration: Double { progress.duration }
+    /// How many submissions it hasn't finished yet.
+    public var behind: Int { Int(submitted - progress.done) }
 
     // MARK: - Memory
 
-    public func makeBuffer(byteCount: Int) throws(GPUError) -> GPUBuffer {
-        let count = max(byteCount, 16)
-        guard let made = device.makeBuffer(length: count, options: .storageModeShared) else { throw .outOfMemory }
-        return GPUBuffer(id: buffers.insert(made), address: GPUAddress(rawValue: made.gpuAddress), byteCount: count)
+    private func keep(_ object: any MTLAllocation) { resident?.addAllocation(object); isNew = true }
+    /// Lets go of something once the GPU is done with everything that was submitted.
+    private func drop(_ object: any MTLAllocation) { released.append((submitted, object)); clean() }
+    private func clean() {
+        let done = progress.done
+        pending.removeAll { $0.ticket <= done }
+        released.removeAll { r in
+            if r.ticket > done { return false }
+            resident?.removeAllocation(r.object); isNew = true
+            return true
+        }
+    }
+    private func allocate(_ byteCount: Int) throws(GPUError) -> any MTLBuffer {
+        guard let made = device.makeBuffer(length: max(byteCount, 16), options: [.storageModeShared, hasBarriers ? .hazardTrackingModeUntracked : .hazardTrackingModeTracked]) else { throw .outOfMemory }
+        keep(made)
+        return made
     }
 
-    public func write(_ bytes: RawSpan, to buffer: GPUBuffer, at offset: Int = 0) throws(GPUError) {
-        guard metal_write(try buffers.find(buffer.id), offset, bytes) else { throw .badHandle }
+    public func makeArray<T>(of type: T.Type, count: Int) throws(GPUError) -> GPUArray<T> {
+        let (size, isTooLarge) = count.multipliedReportingOverflow(by: MemoryLayout<T>.stride)
+        guard count >= 0, !isTooLarge else { throw .outOfMemory }
+        let made = try allocate(size)
+        return GPUArray(id: buffers.insert(made), pointer: GPUPointer(rawValue: made.gpuAddress), count: count)
     }
-
-    public func read(_ buffer: GPUBuffer, at offset: Int = 0, into bytes: inout MutableRawSpan) throws(GPUError) {
-        guard metal_get(try buffers.find(buffer.id), offset, &bytes) else { throw .badHandle }
+    public func write(_ bytes: RawSpan, to array: GPUArray<UInt8>) throws(GPUError) {
+        guard bytes.byteCount <= array.count, metal_write(try buffers.find(array.id), array.byteOffset, bytes) else { throw .badHandle }
     }
-
-    public func release(_ buffer: GPUBuffer) { buffers.remove(buffer.id) }
+    public func read(_ array: GPUArray<UInt8>, into bytes: inout MutableRawSpan) throws(GPUError) {
+        guard bytes.byteCount <= array.count, metal_get(try buffers.find(array.id), array.byteOffset, &bytes) else { throw .badHandle }
+    }
+    /// Reads or changes values where they are, without a copy. The GPU must not be working with them.
+    public func withContents<T: ConvertibleFromBytes & ConvertibleToBytes, Result>(of array: GPUArray<T>, _ body: (inout MutableSpan<T>) -> Result) throws(GPUError) -> Result {
+        let buffer = try buffers.find(array.id)
+        guard array.byteOffset + array.byteCount <= buffer.length else { throw .badHandle }
+        // The buffer stays until the end, even if `body` releases it.
+        return withExtendedLifetime(buffer) {
+            let owner: InlineArray<1, UInt8> = [0]
+            var bytes = metal_contents(owner.span.bytes, buffer, array.byteOffset, array.byteCount), span = MutableSpan<T>(mutating: &bytes)
+            return body(&span)
+        }
+    }
+    public func temporary(_ bytes: RawSpan) throws(GPUError) -> GPUPointer<UInt8> {
+        let size = (bytes.byteCount + 15) & ~15
+        if !temporaries.fits(size) { let old = temporaries.reuse(size, progress.done), chunk = if let old { old } else { try allocate(max(size, 1 << 18)) }; temporaries.add(chunk) }
+        return temporaries.take(bytes, size, submitted + 1)
+    }
+    public func release<T>(_ array: GPUArray<T>) { if let b = buffers.remove(array.id) { drop(b) } }
 
     // MARK: - Textures
 
-    public func makeTexture(width: Int, height: Int, format: GPUPixelFormat) throws(GPUError) -> GPUTexture {
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format.metal, width: max(width, 1), height: max(height, 1), mipmapped: false)
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .shared
-        guard let made = device.makeTexture(descriptor: d) else { throw .outOfMemory }
-        return GPUTexture(id: textures.insert((made, format)))
+    public func makeTexture(width: Int, height: Int, format: GPUPixelFormat, isWritable: Bool) throws(GPUError) -> GPUTexture {
+        guard let made = device.makeTexture(descriptor: describe(width, height, format, isWritable)) else { throw .outOfMemory }
+        return add(made, format)
     }
+    private func describe(_ width: Int, _ height: Int, _ format: GPUPixelFormat, _ isWritable: Bool) -> MTLTextureDescriptor {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format.metal, width: max(width, 1), height: max(height, 1), mipmapped: false)
+        d.usage = isWritable ? [.renderTarget, .shaderRead, .shaderWrite] : [.renderTarget, .shaderRead]
+        d.storageMode = .shared; d.hazardTrackingMode = hasBarriers ? .untracked : .tracked
+        return d
+    }
+    private func add(_ texture: any MTLTexture, _ format: GPUPixelFormat) -> GPUTexture {
+        keep(texture)
+        return GPUTexture(id: textures.insert((texture, format)), address: hasAddresses ? metal_address(texture) : 0)
+    }
+    /// Lets shaders and draws use a texture that somebody else has made, such as that of a window. Release it when that frame is submitted.
+    public func adopt(_ texture: any MTLTexture) throws(GPUError) -> GPUTexture {
+        guard let format = GPUPixelFormat(texture.pixelFormat) else { throw .badHandle }
+        return add(texture, format)
+    }
+    #if canImport(IOSurface) && !targetEnvironment(simulator)
+    /// A texture whose pixels are those of a surface, which other programs and the system can see as well. Nothing is copied.
+    public func makeTexture(sharing surface: IOSurface, plane: Int = 0, format: GPUPixelFormat, isWritable: Bool = false) throws(GPUError) -> GPUTexture {
+        let isPlanar = surface.planeCount > 0
+        guard plane >= 0, plane < max(surface.planeCount, 1) else { throw .badHandle }
+        let d = describe(isPlanar ? surface.widthOfPlane(at: plane) : surface.width, isPlanar ? surface.heightOfPlane(at: plane) : surface.height, format, isWritable)
+        guard let made = device.makeTexture(descriptor: d, iosurface: surface, plane: plane) else { throw .badHandle }
+        return add(made, format)
+    }
+    #endif
 
     public func write(_ pixels: RawSpan, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError) {
         let (to, format) = try textures.find(texture.id)
         guard metal_replace(to, x, y, width, height, format.bytesPerPixel, bytesPerRow, pixels) else { throw .badHandle }
     }
-
     public func pixels(of texture: GPUTexture) throws(GPUError) -> [UInt8] {
         let (from, format) = try textures.find(texture.id)
         var out = [UInt8](repeating: 0, count: from.width * from.height * format.bytesPerPixel)
@@ -84,21 +147,29 @@ public final class MetalDevice: GPUDevice {
         }
         return out
     }
+    public func release(_ texture: GPUTexture) { if let t = textures.remove(texture.id) { drop(t.texture) } }
 
-    public func address(of texture: GPUTexture) throws(GPUError) -> GPUAddress {
-        GPUAddress(rawValue: metal_address(try textures.find(texture.id).texture))
+    // MARK: - Shaders
+
+    private func library(_ source: String) throws(GPUError) -> any MTLLibrary {
+        do { return try device.makeLibrary(source: source, options: nil) } catch { throw .badShader(error.localizedDescription) }
     }
-
-    public func release(_ texture: GPUTexture) { textures.remove(texture.id) }
-
-    // MARK: - Drawing
-
+    private func function(_ name: String, in library: any MTLLibrary) throws(GPUError) -> any MTLFunction {
+        guard let f = library.makeFunction(name: name) else { throw .badShader("There is no function \(name). There are: \(library.functionNames.joined(separator: ", ")).") }
+        return f
+    }
+    /// What a function has declared. Simulators don't know, so arguments aren't checked there.
+    private static func bindings(of name: String, in library: any MTLLibrary) -> [any MTLBinding] {
+        #if targetEnvironment(simulator)
+        []
+        #else
+        library.reflection(functionName: name)?.bindings ?? []
+        #endif
+    }
     public func makePipeline(_ descriptor: GPUPipelineDescriptor) throws(GPUError) -> GPUPipeline {
-        guard let library = try? device.makeLibrary(source: descriptor.source, options: nil),
-              let vertex = library.makeFunction(name: descriptor.vertex), let fragment = library.makeFunction(name: descriptor.fragment) else { throw .badShader }
-        let d = MTLRenderPipelineDescriptor()
-        d.vertexFunction = vertex
-        d.fragmentFunction = fragment
+        let library = try library(descriptor.source), d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = try function(descriptor.vertex, in: library)
+        d.fragmentFunction = try function(descriptor.fragment, in: library)
         guard let color = d.colorAttachments[0] else { throw .failed }
         color.pixelFormat = descriptor.target.metal
         if descriptor.blends {
@@ -106,108 +177,56 @@ public final class MetalDevice: GPUDevice {
             color.sourceRGBBlendFactor = .one; color.destinationRGBBlendFactor = .oneMinusSourceAlpha
             color.sourceAlphaBlendFactor = .one; color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
         }
-        guard let made = try? device.makeRenderPipelineState(descriptor: d) else { throw .badShader }
-        return GPUPipeline(id: pipelines.insert(made))
+        let wants = Wants([descriptor.vertex, descriptor.fragment].flatMap { Self.bindings(of: $0, in: library) })
+        do { return GPUPipeline(id: pipelines.insert(Pipeline(try device.makeRenderPipelineState(descriptor: d), wants))) } catch { throw .badShader(error.localizedDescription) }
+    }
+    public func makeKernel(source: String, function name: String) throws(GPUError) -> GPUKernel {
+        let library = try library(source), f = try function(name, in: library), wants = Wants(Self.bindings(of: name, in: library))
+        do { return GPUKernel(id: kernels.insert(Kernel(try device.makeComputePipelineState(function: f), wants))) } catch { throw .badShader(error.localizedDescription) }
     }
 
-    /// Adds a draw to an encoder of yours, for instance one that draws to a window.
-    public func encode(_ draw: GPUDraw, into encoder: any MTLRenderCommandEncoder) throws(GPUError) {
-        let pipeline = try pipelines.find(draw.pipeline.id), bytes = draw.arguments.bytes
-        // Metal takes no more than this at once.
-        guard bytes.count <= 4096 else { throw .outOfMemory }
-        if draw.instanceCount == 0 || draw.vertexCount == 0 { return }
-        encoder.setRenderPipelineState(pipeline)
-        for b in draw.buffers { encoder.useResource(try buffers.find(b.id), usage: .read, stages: [.vertex, .fragment]) }
-        for (i, t) in draw.textures.enumerated() {
-            let texture = try textures.find(t.id).texture
-            encoder.useResource(texture, usage: .read, stages: .fragment)
-            // For devices without addresses of textures, such as the simulators.
-            if i < 31 { encoder.setFragmentTexture(texture, index: i) }
-        }
-        if !bytes.isEmpty { guard metal_set_arguments(encoder, bytes.span.bytes) else { throw .failed } }
-        encoder.drawPrimitives(type: draw.shape == .triangles ? .triangle : .triangleStrip, vertexStart: 0, vertexCount: draw.vertexCount, instanceCount: draw.instanceCount)
-    }
+    // MARK: - Work
 
-    /// Adds passes to a command buffer of yours, before what you add yourself.
-    public func encode(_ passes: [GPUPass], into commands: any MTLCommandBuffer) throws(GPUError) {
-        for p in passes {
-            let d = MTLRenderPassDescriptor()
-            guard let color = d.colorAttachments[0] else { throw .failed }
-            color.texture = try textures.find(p.target.id).texture
-            color.storeAction = .store
-            color.loadAction = p.clearColor == nil ? .load : .clear
-            if let c = p.clearColor { color.clearColor = MTLClearColor(red: Double(c.x), green: Double(c.y), blue: Double(c.z), alpha: Double(c.w)) }
-            guard let encoder = commands.makeRenderCommandEncoder(descriptor: d) else { throw .failed }
-            // An encoder that isn't ended must not go away.
-            defer { encoder.endEncoding() }
-            for draw in p.draws { try encode(draw, into: encoder) }
-        }
-    }
-
-    public func submit(_ passes: [GPUPass]) throws(GPUError) -> GPUTicket {
-        guard let commands = queue.makeCommandBuffer() else { throw .failed }
-        try encode(passes, into: commands)
-        return commit(commands)
-    }
-    private func commit(_ commands: any MTLCommandBuffer) -> GPUTicket {
-        commands.commit()
+    @discardableResult
+    public func submit(_ record: (inout MetalCommands) throws(GPUError) -> Void) throws(GPUError) -> GPUTicket {
+        clean()
+        guard let buffer = queue.makeCommandBufferWithUnretainedReferences() else { throw .failed }
+        var commands = MetalCommands(device: self, buffer: buffer)
+        // An encoder that isn't ended must not go away.
+        do { try record(&commands); commands.end() } catch { commands.end(); throw error }
+        if isNew { resident?.commit(); isNew = false }
         submitted += 1
-        pending.append((submitted, commands))
-        return GPUTicket(value: submitted)
+        let ticket = submitted, progress = progress
+        buffer.addCompletedHandler { b in progress.arrive(at: ticket, b.status == .completed, b.gpuEndTime - b.gpuStartTime) }
+        buffer.commit()
+        pending.append((ticket, buffer))
+        temporaries.submit()
+        return GPUTicket(value: ticket)
     }
-
-    // MARK: - Computing
-
-    public func makeKernel(source: String, function: String) throws(GPUError) -> GPUKernel {
-        guard let library = try? device.makeLibrary(source: source, options: nil), let f = library.makeFunction(name: function),
-              let made = try? device.makeComputePipelineState(function: f) else { throw .badShader }
-        return GPUKernel(id: kernels.insert(made))
-    }
-
-    public func submit(_ jobs: [GPUJob]) throws(GPUError) -> GPUTicket {
-        guard let commands = queue.makeCommandBuffer() else { throw .failed }
-        try encode(jobs, into: commands)
-        return commit(commands)
-    }
-
-    /// Adds jobs to a command buffer of yours.
-    public func encode(_ jobs: [GPUJob], into commands: any MTLCommandBuffer) throws(GPUError) {
-        // One after the other, as this kind of encoder does unless it is told otherwise.
-        guard let encoder = commands.makeComputeCommandEncoder() else { throw .failed }
-        defer { encoder.endEncoding() }
-        for j in jobs where j.count.min() > 0 {
-            let state = try kernels.find(j.kernel.id), bytes = j.arguments.bytes
-            guard bytes.count <= 4096 else { throw .outOfMemory }
-            encoder.setComputePipelineState(state)
-            for b in j.buffers { encoder.useResource(try buffers.find(b.id), usage: [.read, .write]) }
-            for (i, t) in j.textures.enumerated() {
-                let texture = try textures.find(t.id).texture
-                encoder.useResource(texture, usage: .read)
-                if i < 31 { encoder.setTexture(texture, index: i) }
-            }
-            if !bytes.isEmpty { guard metal_set_job_arguments(encoder, bytes.span.bytes) else { throw .failed } }
-            // As wide as the GPU works at once, and in squares where there are rows.
-            let wide = state.threadExecutionWidth, most = state.maxTotalThreadsPerThreadgroup
-            encoder.dispatchThreads(MTLSize(width: j.count.x, height: j.count.y, depth: j.count.z),
-                threadsPerThreadgroup: j.count.y > 1 ? MTLSize(width: wide, height: max(most / wide, 1), depth: 1) : MTLSize(width: most, height: 1, depth: 1))
-        }
-    }
-
     public func wait(for ticket: GPUTicket) throws(GPUError) {
-        var isFine = true
-        while let (number, commands) = pending.first, number <= ticket.value {
-            commands.waitUntilCompleted()
-            if commands.status != .completed { isFine = false }
-            lastDuration = commands.gpuEndTime - commands.gpuStartTime
-            pending.removeFirst()
-        }
-        if !isFine { throw .failed }
+        // It returns when its handler has run.
+        pending.last { $0.ticket <= ticket.value }?.commands.waitUntilCompleted()
+        if progress.hasFailed(ticket.value) { throw .failed }
+        clean()
+    }
+    public func finish(_ ticket: GPUTicket) async throws(GPUError) {
+        await progress.wait(until: min(ticket.value, submitted))
+        if progress.hasFailed(ticket.value) { throw .failed }
+        clean()
+    }
+    /// Lets Metal know of everything that shaders may look at, where it has to be told anew each time.
+    func show(_ to: any MTLComputeCommandEncoder) { if resident == nil { for b in buffers.all { to.useResource(b, usage: [.read, .write]) }; for b in temporaries.all { to.useResource(b, usage: .read) } } }
+    func show(_ to: any MTLRenderCommandEncoder) {
+        if resident == nil { for b in buffers.all { to.useResource(b, usage: .read, stages: [.vertex, .fragment]) }; for b in temporaries.all { to.useResource(b, usage: .read, stages: [.vertex, .fragment]) } }
     }
 }
 
 extension GPUPixelFormat {
     var metal: MTLPixelFormat {
-        switch self { case .rgba8: .rgba8Unorm; case .bgra8: .bgra8Unorm; case .r8: .r8Unorm; case .r16: .r16Unorm; case .rgba16Float: .rgba16Float }
+        switch self { case .rgba8: .rgba8Unorm; case .bgra8: .bgra8Unorm; case .r8: .r8Unorm; case .r16: .r16Unorm; case .rg8: .rg8Unorm; case .r32Float: .r32Float; case .rgba16Float: .rgba16Float }
+    }
+    init?(_ f: MTLPixelFormat) {
+        switch f { case .rgba8Unorm: self = .rgba8; case .bgra8Unorm: self = .bgra8; case .r8Unorm: self = .r8; case .r16Unorm: self = .r16; case .rg8Unorm: self = .rg8; case .r32Float: self = .r32Float; case .rgba16Float: self = .rgba16Float; default: return nil }
     }
 }
 #endif
