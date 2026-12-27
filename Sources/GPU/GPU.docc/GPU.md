@@ -42,10 +42,12 @@ This module knows no particular GPU. Write functions for `some GPUDevice`, and p
 
 - ``GPUPipelineDescriptor``
 - ``GPUPipeline``
+- ``GPUKernel``
 - ``GPUArguments``
 
 ### Drawing
 
 - ``GPUDraw``
 - ``GPUPass``
+- ``GPUJob``
 - ``GPUTicket``

@@ -27,7 +27,24 @@ public struct GPUDraw: Sendable {
     }
 }
 
-/// The arguments of a draw, laid out as shaders expect a struct with these members.
+/// A function that runs many times at once, on what its arguments point to.
+public struct GPUJob: Sendable {
+    public var kernel: GPUKernel
+    /// How often it runs, along each axis. The function is told which time it is.
+    public var count: SIMD3<Int>
+    /// The struct that it gets as its first buffer.
+    public var arguments: GPUArguments
+    /// What the arguments point to, directly or not. Buffers may be written.
+    public var buffers: [GPUBuffer], textures: [GPUTexture]
+    public init(_ kernel: GPUKernel, count: SIMD3<Int>, arguments: GPUArguments, buffers: [GPUBuffer] = [], textures: [GPUTexture] = []) {
+        self.kernel = kernel; self.count = count; self.arguments = arguments; self.buffers = buffers; self.textures = textures
+    }
+    public init(_ kernel: GPUKernel, count: Int, arguments: GPUArguments, buffers: [GPUBuffer] = []) {
+        self.init(kernel, count: SIMD3(count, 1, 1), arguments: arguments, buffers: buffers)
+    }
+}
+
+/// The arguments of a draw or a job, laid out as shaders expect a struct with these members.
 ///
 ///     var arguments = GPUArguments()
 ///     arguments.append(vertices.address)              // const device Vertex* vertices;

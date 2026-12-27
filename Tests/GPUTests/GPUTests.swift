@@ -27,12 +27,15 @@ private struct Ledger: GPUDevice {
     }
     mutating func release(_ buffer: GPUBuffer) { alive.remove(buffer.id) }
     func makeTexture(width: Int, height: Int, format: GPUPixelFormat) throws(GPUError) -> GPUTexture { throw .unavailable }
-    func write(_ pixels: Span<UInt8>, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError) { throw .unavailable }
+    func read(_ buffer: GPUBuffer, at offset: Int, into bytes: inout MutableRawSpan) throws(GPUError) { throw .unavailable }
+    func write(_ pixels: RawSpan, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError) { throw .unavailable }
     func pixels(of texture: GPUTexture) throws(GPUError) -> [UInt8] { throw .unavailable }
     func address(of texture: GPUTexture) throws(GPUError) -> GPUAddress { throw .unavailable }
     func release(_ texture: GPUTexture) {}
     func makePipeline(_ descriptor: GPUPipelineDescriptor) throws(GPUError) -> GPUPipeline { throw .unavailable }
+    func makeKernel(source: String, function: String) throws(GPUError) -> GPUKernel { throw .unavailable }
     func submit(_ passes: [GPUPass]) throws(GPUError) -> GPUTicket { throw .unavailable }
+    func submit(_ jobs: [GPUJob]) throws(GPUError) -> GPUTicket { throw .unavailable }
     func wait(for ticket: GPUTicket) throws(GPUError) { throw .unavailable }
 }
 
@@ -92,9 +95,31 @@ struct MetalTests {
         #expect(gpu.lastDuration > 0)
     }
 
+    @Test("Computes one after the other")
+    func compute() throws {
+        guard var gpu = try? MetalDevice() else { return }
+        let kernel = try gpu.makeKernel(source: """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct Arguments { const device float* from; device float* to; float factor; };
+            kernel void scale(uint3 at [[thread_position_in_grid]], constant Arguments& a [[buffer(0)]]) { a.to[at.x] = a.from[at.x] * a.factor + 1; }
+            """, function: "scale")
+        let count = 100_003, from = try gpu.makeBuffer(byteCount: count * 4), to = try gpu.makeBuffer(byteCount: count * 4)
+        let numbers = (0..<count).map(Float.init)
+        try gpu.write(numbers.span.bytes, to: from)
+        func job(_ a: GPUBuffer, _ b: GPUBuffer, _ factor: Float) -> GPUJob {
+            var x = GPUArguments()
+            x.append(a.address); x.append(b.address); x.append(factor); x.align(to: 8)
+            return GPUJob(kernel, count: count, arguments: x, buffers: [a, b])
+        }
+        try gpu.wait(for: gpu.submit([job(from, to, 2), job(to, from, 0.5)]))
+        #expect(try gpu.values(of: from, count: count, repeating: Float(0)) == numbers.map { ($0 * 2 + 1) * 0.5 + 1 })
+        #expect(throws: GPUError.badHandle) { try gpu.values(of: from, count: count + 1, repeating: Float(0)) }
+    }
+
     @Test("Refuses what is wrong")
     func mistakes() throws {
-        guard let gpu = try? MetalDevice() else { return }
+        guard var gpu = try? MetalDevice() else { return }
         let buffer = try gpu.makeBuffer(byteCount: 16), bytes = [UInt8](repeating: 0, count: 17), texture = try gpu.makeTexture(width: 2, height: 2, format: .r8)
         #expect(throws: GPUError.badHandle) { try gpu.write(bytes.span.bytes, to: buffer) }
         #expect(throws: GPUError.badHandle) { try gpu.write(bytes.span, bytesPerRow: 2, to: texture, x: 1, y: 0, width: 2, height: 2) }

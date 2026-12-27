@@ -5,7 +5,8 @@ public import Metal
 
 /// The GPU of an Apple device.
 ///
-/// Shaders are written in the Metal Shading Language. Both functions of a pipeline get the arguments of a draw as `constant Arguments& [[buffer(0)]]`.
+/// Shaders are written in the Metal Shading Language. Both functions of a pipeline get the arguments of a draw as `constant Arguments& [[buffer(0)]]`,
+/// and so does a kernel. Which time it runs is its `uint3 [[thread_position_in_grid]]`.
 public final class MetalDevice: GPUDevice {
     /// What handles stand for, by their number. Numbers of what was released are given out again.
     private struct Table<Element> {
@@ -29,6 +30,7 @@ public final class MetalDevice: GPUDevice {
     private var buffers = Table<any MTLBuffer>()
     private var textures = Table<(texture: any MTLTexture, format: GPUPixelFormat)>()
     private var pipelines = Table<any MTLRenderPipelineState>()
+    private var kernels = Table<any MTLComputePipelineState>()
     private var submitted: UInt64 = 0
     private var pending: [(ticket: UInt64, commands: any MTLCommandBuffer)] = []
     public private(set) var lastDuration = 0.0
@@ -52,6 +54,10 @@ public final class MetalDevice: GPUDevice {
         guard metal_write(try buffers.find(buffer.id), offset, bytes) else { throw .badHandle }
     }
 
+    public func read(_ buffer: GPUBuffer, at offset: Int = 0, into bytes: inout MutableRawSpan) throws(GPUError) {
+        guard metal_get(try buffers.find(buffer.id), offset, &bytes) else { throw .badHandle }
+    }
+
     public func release(_ buffer: GPUBuffer) { buffers.remove(buffer.id) }
 
     // MARK: - Textures
@@ -64,9 +70,9 @@ public final class MetalDevice: GPUDevice {
         return GPUTexture(id: textures.insert((made, format)))
     }
 
-    public func write(_ pixels: Span<UInt8>, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError) {
+    public func write(_ pixels: RawSpan, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError) {
         let (to, format) = try textures.find(texture.id)
-        guard metal_replace(to, x, y, width, height, format.bytesPerPixel, bytesPerRow, pixels.bytes) else { throw .badHandle }
+        guard metal_replace(to, x, y, width, height, format.bytesPerPixel, bytesPerRow, pixels) else { throw .badHandle }
     }
 
     public func pixels(of texture: GPUTexture) throws(GPUError) -> [UInt8] {
@@ -141,10 +147,50 @@ public final class MetalDevice: GPUDevice {
     public func submit(_ passes: [GPUPass]) throws(GPUError) -> GPUTicket {
         guard let commands = queue.makeCommandBuffer() else { throw .failed }
         try encode(passes, into: commands)
+        return commit(commands)
+    }
+    private func commit(_ commands: any MTLCommandBuffer) -> GPUTicket {
         commands.commit()
         submitted += 1
         pending.append((submitted, commands))
         return GPUTicket(value: submitted)
+    }
+
+    // MARK: - Computing
+
+    public func makeKernel(source: String, function: String) throws(GPUError) -> GPUKernel {
+        guard let library = try? device.makeLibrary(source: source, options: nil), let f = library.makeFunction(name: function),
+              let made = try? device.makeComputePipelineState(function: f) else { throw .badShader }
+        return GPUKernel(id: kernels.insert(made))
+    }
+
+    public func submit(_ jobs: [GPUJob]) throws(GPUError) -> GPUTicket {
+        guard let commands = queue.makeCommandBuffer() else { throw .failed }
+        try encode(jobs, into: commands)
+        return commit(commands)
+    }
+
+    /// Adds jobs to a command buffer of yours.
+    public func encode(_ jobs: [GPUJob], into commands: any MTLCommandBuffer) throws(GPUError) {
+        // One after the other, as this kind of encoder does unless it is told otherwise.
+        guard let encoder = commands.makeComputeCommandEncoder() else { throw .failed }
+        defer { encoder.endEncoding() }
+        for j in jobs where j.count.min() > 0 {
+            let state = try kernels.find(j.kernel.id), bytes = j.arguments.bytes
+            guard bytes.count <= 4096 else { throw .outOfMemory }
+            encoder.setComputePipelineState(state)
+            for b in j.buffers { encoder.useResource(try buffers.find(b.id), usage: [.read, .write]) }
+            for (i, t) in j.textures.enumerated() {
+                let texture = try textures.find(t.id).texture
+                encoder.useResource(texture, usage: .read)
+                if i < 31 { encoder.setTexture(texture, index: i) }
+            }
+            if !bytes.isEmpty { guard metal_set_job_arguments(encoder, bytes.span.bytes) else { throw .failed } }
+            // As wide as the GPU works at once, and in squares where there are rows.
+            let wide = state.threadExecutionWidth, most = state.maxTotalThreadsPerThreadgroup
+            encoder.dispatchThreads(MTLSize(width: j.count.x, height: j.count.y, depth: j.count.z),
+                threadsPerThreadgroup: j.count.y > 1 ? MTLSize(width: wide, height: max(most / wide, 1), depth: 1) : MTLSize(width: most, height: 1, depth: 1))
+        }
     }
 
     public func wait(for ticket: GPUTicket) throws(GPUError) {
@@ -161,7 +207,7 @@ public final class MetalDevice: GPUDevice {
 
 extension GPUPixelFormat {
     var metal: MTLPixelFormat {
-        switch self { case .rgba8: .rgba8Unorm; case .bgra8: .bgra8Unorm; case .r8: .r8Unorm; case .rgba16Float: .rgba16Float }
+        switch self { case .rgba8: .rgba8Unorm; case .bgra8: .bgra8Unorm; case .r8: .r8Unorm; case .r16: .r16Unorm; case .rgba16Float: .rgba16Float }
     }
 }
 #endif

@@ -21,6 +21,14 @@ static inline bool metal_write(id<MTLBuffer> _Nonnull to, long offset, const voi
     return true;
 }
 
+/// Copies bytes out of a buffer. Returns false, and does nothing, if there aren't as many.
+static inline bool metal_get(id<MTLBuffer> _Nonnull from, long offset, void *_Nonnull __sized_by(n) bytes __noescape, long n) {
+    long size = (long)from.length;
+    if (offset < 0 || n < 0 || n > size || offset > size - n) return false;
+    memcpy(bytes, (const char *)from.contents + offset, (size_t)n);
+    return true;
+}
+
 /// Whether so many rows are all there.
 static inline bool metal_has(long n, long rowBytes, long step, long rows) {
     return n >= 0 && rowBytes > 0 && step >= rowBytes && rows > 0 && rows - 1 <= (n - rowBytes) / step && n >= rowBytes;
@@ -43,6 +51,11 @@ static inline bool metal_set_arguments(id<MTLRenderCommandEncoder> _Nonnull to, 
     if (n <= 0 || n > 4096) return false;
     [to setVertexBytes:bytes length:(NSUInteger)n atIndex:0];
     [to setFragmentBytes:bytes length:(NSUInteger)n atIndex:0];
+    return true;
+}
+static inline bool metal_set_job_arguments(id<MTLComputeCommandEncoder> _Nonnull to, const void *_Nonnull __sized_by(n) bytes __noescape, long n) {
+    if (n <= 0 || n > 4096) return false;
+    [to setBytes:bytes length:(NSUInteger)n atIndex:0];
     return true;
 }
 /// The number by which shaders know a texture.

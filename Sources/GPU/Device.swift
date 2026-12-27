@@ -20,17 +20,23 @@ public struct GPUTexture: Hashable, BitwiseCopyable, Sendable {
     public init(id: UInt32) { self.id = id }
 }
 
-/// Shaders, ready to run.
+/// Shaders that draw, ready to run.
 public struct GPUPipeline: Hashable, BitwiseCopyable, Sendable {
     public let id: UInt32
     public init(id: UInt32) { self.id = id }
 }
 
+/// A shader that computes, ready to run.
+public struct GPUKernel: Hashable, BitwiseCopyable, Sendable {
+    public let id: UInt32
+    public init(id: UInt32) { self.id = id }
+}
+
 public enum GPUPixelFormat: UInt8, Sendable {
-    case rgba8, bgra8, r8, rgba16Float
+    case rgba8, bgra8, r8, rgba16Float, r16
 
     public var bytesPerPixel: Int {
-        switch self { case .r8: 1; case .rgba8, .bgra8: 4; case .rgba16Float: 8 }
+        switch self { case .r8: 1; case .r16: 2; case .rgba8, .bgra8: 4; case .rgba16Float: 8 }
     }
 }
 
@@ -76,12 +82,14 @@ public protocol GPUDevice {
     mutating func makeBuffer(byteCount: Int) throws(GPUError) -> GPUBuffer
     /// Copies bytes into a buffer. The GPU must not be reading this part.
     mutating func write(_ bytes: RawSpan, to buffer: GPUBuffer, at offset: Int) throws(GPUError)
+    /// Copies bytes out of a buffer. Wait for what writes them first.
+    mutating func read(_ buffer: GPUBuffer, at offset: Int, into bytes: inout MutableRawSpan) throws(GPUError)
     /// Gives a buffer back. The GPU must be done with it.
     mutating func release(_ buffer: GPUBuffer)
 
     mutating func makeTexture(width: Int, height: Int, format: GPUPixelFormat) throws(GPUError) -> GPUTexture
     /// Replaces part of a texture with rows of pixels that start `bytesPerRow` apart.
-    mutating func write(_ pixels: Span<UInt8>, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError)
+    mutating func write(_ pixels: RawSpan, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError)
     /// All pixels, row by row. Wait for what draws them first.
     mutating func pixels(of texture: GPUTexture) throws(GPUError) -> [UInt8]
     /// What a shader finds a texture by, as one of its arguments.
@@ -89,15 +97,31 @@ public protocol GPUDevice {
     mutating func release(_ texture: GPUTexture)
 
     mutating func makePipeline(_ descriptor: GPUPipelineDescriptor) throws(GPUError) -> GPUPipeline
+    /// - Parameters:
+    ///   - source: In the language of the device.
+    ///   - function: The name of a function in it that computes.
+    mutating func makeKernel(source: String, function: String) throws(GPUError) -> GPUKernel
 
     /// Hands over work and returns at once. It runs in this order, after everything submitted before.
     mutating func submit(_ passes: [GPUPass]) throws(GPUError) -> GPUTicket
+    /// The same for what is computed. Each has all of what those before it have written.
+    mutating func submit(_ jobs: [GPUJob]) throws(GPUError) -> GPUTicket
     mutating func wait(for ticket: GPUTicket) throws(GPUError)
     /// How many seconds the GPU worked on what was waited for last.
     var lastDuration: Double { get }
 }
 
 extension GPUDevice {
+    public mutating func write(_ pixels: Span<UInt8>, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError) {
+        try write(pixels.bytes, bytesPerRow: bytesPerRow, to: texture, x: x, y: y, width: width, height: height)
+    }
+    /// The numbers in a buffer.
+    public mutating func values<T: ConvertibleFromBytes & ConvertibleToBytes>(of buffer: GPUBuffer, count: Int, repeating zero: T) throws(GPUError) -> [T] {
+        var all = [T](repeating: zero, count: count)
+        var span = all.mutableSpan, bytes = span.mutableBytes
+        try read(buffer, at: 0, into: &bytes)
+        return all
+    }
     /// Draws into a texture, waits for it, and returns its pixels.
     public mutating func render(_ draws: [GPUDraw], to target: GPUTexture, clearColor: SIMD4<Float>) throws(GPUError) -> [UInt8] {
         try wait(for: submit([GPUPass(target: target, clearColor: clearColor, draws: draws)]))
