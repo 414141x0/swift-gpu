@@ -44,10 +44,18 @@ public struct GPUPipelineDescriptor: Hashable, Sendable {
     public var count: GPUCount
     /// The struct that it gets as its first buffer.
     public var arguments: GPUArguments
+    /// Explicit 1D threadgroup size (`0` lets the device choose automatically).
+    public var groupSize: Int
 
-    @inlinable public init(_ kernel: GPUKernel, count: GPUCount, _ arguments: consuming GPUArguments) { self.kernel = kernel; self.count = count; self.arguments = arguments }
-    @inlinable public init(_ kernel: GPUKernel, count: Int, _ arguments: consuming GPUArguments) { self.init(kernel, count: .exactly(SIMD3(count, 1, 1)), arguments) }
-    @inlinable public init(_ kernel: GPUKernel, width: Int, height: Int, _ arguments: consuming GPUArguments) { self.init(kernel, count: .exactly(SIMD3(width, height, 1)), arguments) }
+    @inlinable public init(_ kernel: GPUKernel, count: GPUCount, groupSize: Int = 0, _ arguments: consuming GPUArguments) {
+        self.kernel = kernel; self.count = count; self.groupSize = groupSize; self.arguments = arguments
+    }
+    @inlinable public init(_ kernel: GPUKernel, count: Int, groupSize: Int = 0, _ arguments: consuming GPUArguments) {
+        self.init(kernel, count: .exactly(SIMD3(count, 1, 1)), groupSize: groupSize, arguments)
+    }
+    @inlinable public init(_ kernel: GPUKernel, width: Int, height: Int, _ arguments: consuming GPUArguments) {
+        self.init(kernel, count: .exactly(SIMD3(width, height, 1)), groupSize: 0, arguments)
+    }
 }
 
 /// Instances of one shape, with everything that is read to draw them.

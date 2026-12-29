@@ -34,6 +34,10 @@ public final class MetalDevice: GPUDevice {
     private var pending: [(ticket: UInt64, commands: any MTLCommandBuffer)] = []
     /// What was released while the GPU may have worked with it.
     private var released: [(ticket: UInt64, object: any MTLAllocation)] = []
+    /// Power-of-two resident `MTLBuffer` pool: avoids repeated `makeBuffer` syscalls and `MTLResidencySet.commit()` rebuilds.
+    private var bufferPool: [any MTLBuffer] = []
+    private var poolBytes = 0
+    private var libraries: [String: any MTLLibrary] = [:]
     private var temporaries = Temporaries()
 
     /// - Parameter device: The one the system prefers, unless told otherwise.
@@ -54,6 +58,11 @@ public final class MetalDevice: GPUDevice {
 
     // MARK: - Memory
 
+    private static func bucketSize(_ byteCount: Int) -> Int {
+        let n = max(byteCount, 16)
+        return 1 << (Int.bitWidth - (n - 1).leadingZeroBitCount)
+    }
+
     private func keep(_ object: any MTLAllocation) { resident?.addAllocation(object); isNew = true }
     /// Lets go of something once the GPU is done with everything that was submitted.
     private func drop(_ object: any MTLAllocation) { released.append((submitted, object)); clean() }
@@ -62,12 +71,25 @@ public final class MetalDevice: GPUDevice {
         pending.removeAll { $0.ticket <= done }
         released.removeAll { r in
             if r.ticket > done { return false }
+            if let buf = r.object as? any MTLBuffer,
+               bufferPool.count < 64,
+               poolBytes + buf.length <= 64 * 1024 * 1024 {
+                bufferPool.append(buf)
+                poolBytes += buf.length
+                return true
+            }
             resident?.removeAllocation(r.object); isNew = true
             return true
         }
     }
     private func allocate(_ byteCount: Int) throws(GPUError) -> any MTLBuffer {
-        guard let made = device.makeBuffer(length: max(byteCount, 16), options: [.storageModeShared, hasBarriers ? .hazardTrackingModeUntracked : .hazardTrackingModeTracked]) else { throw .outOfMemory }
+        let cap = Self.bucketSize(byteCount)
+        if let idx = bufferPool.firstIndex(where: { $0.length == cap }) {
+            let reused = bufferPool.remove(at: idx)
+            poolBytes -= reused.length
+            return reused
+        }
+        guard let made = device.makeBuffer(length: cap, options: [.storageModeShared, hasBarriers ? .hazardTrackingModeUntracked : .hazardTrackingModeTracked]) else { throw .outOfMemory }
         keep(made)
         return made
     }
@@ -85,14 +107,14 @@ public final class MetalDevice: GPUDevice {
         guard bytes.byteCount <= array.count, metal_get(try buffers.find(array.id), array.byteOffset, &bytes) else { throw .badHandle }
     }
     /// Reads or changes values where they are, without a copy. The GPU must not be working with them.
-    public func withContents<T: ConvertibleFromBytes & ConvertibleToBytes, Result>(of array: GPUArray<T>, _ body: (inout MutableSpan<T>) -> Result) throws(GPUError) -> Result {
+    public func withContents<T: ConvertibleFromBytes & ConvertibleToBytes, Result>(of array: GPUArray<T>, _ body: (inout MutableSpan<T>) throws(GPUError) -> Result) throws(GPUError) -> Result {
         let buffer = try buffers.find(array.id)
         guard array.byteOffset + array.byteCount <= buffer.length else { throw .badHandle }
         // The buffer stays until the end, even if `body` releases it.
-        return withExtendedLifetime(buffer) {
+        return try withExtendedLifetime(buffer) { () throws(GPUError) -> Result in
             let owner: InlineArray<1, UInt8> = [0]
             var bytes = metal_contents(owner.span.bytes, buffer, array.byteOffset, array.byteCount), span = MutableSpan<T>(mutating: &bytes)
-            return body(&span)
+            return try body(&span)
         }
     }
     public func temporary(_ bytes: RawSpan) throws(GPUError) -> GPUPointer<UInt8> {
@@ -152,7 +174,12 @@ public final class MetalDevice: GPUDevice {
     // MARK: - Shaders
 
     private func library(_ source: String) throws(GPUError) -> any MTLLibrary {
-        do { return try device.makeLibrary(source: source, options: nil) } catch { throw .badShader(error.localizedDescription) }
+        if let cached = libraries[source] { return cached }
+        do {
+            let compiled = try device.makeLibrary(source: source, options: nil)
+            libraries[source] = compiled
+            return compiled
+        } catch { throw .badShader(error.localizedDescription) }
     }
     private func function(_ name: String, in library: any MTLLibrary) throws(GPUError) -> any MTLFunction {
         guard let f = library.makeFunction(name: name) else { throw .badShader("There is no function \(name). There are: \(library.functionNames.joined(separator: ", ")).") }

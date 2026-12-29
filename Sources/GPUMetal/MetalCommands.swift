@@ -41,7 +41,13 @@ public struct MetalCommands: GPUCommands {
         let wide = kernel.wide, most = kernel.most
         switch job.count {
         case .exactly(let n):
-            e.dispatchThreads(MTLSize(width: n.x, height: n.y, depth: n.z), threadsPerThreadgroup: n.y > 1 ? MTLSize(width: wide, height: max(most / wide, 1), depth: 1) : MTLSize(width: most, height: 1, depth: 1))
+            if job.groupSize > 0 {
+                let g = job.groupSize
+                let groups = (n.x + g - 1) / g
+                e.dispatchThreadgroups(MTLSize(width: groups, height: n.y, depth: n.z), threadsPerThreadgroup: MTLSize(width: g, height: 1, depth: 1))
+            } else {
+                e.dispatchThreads(MTLSize(width: n.x, height: n.y, depth: n.z), threadsPerThreadgroup: n.y > 1 ? MTLSize(width: wide, height: max(most / wide, 1), depth: 1) : MTLSize(width: most, height: 1, depth: 1))
+            }
         case .found(let a):
             guard a.count >= 3 else { throw .badHandle }
             e.dispatchThreadgroups(indirectBuffer: try device.buffers.find(a.id), indirectBufferOffset: a.byteOffset, threadsPerThreadgroup: MTLSize(width: wide, height: 1, depth: 1))
