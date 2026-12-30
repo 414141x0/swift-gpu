@@ -57,9 +57,9 @@ This module knows no particular GPU. Write functions for `some GPUDevice`, and p
 - ``GPUCount``
 - ``GPUTicket``
 
-### Data-Parallel Primitives
+### What others are made of
 
-- ``GPUMonoid``
 - ``GPUScanPipeline``
+- ``GPUMonoid``
 - ``GPUCompactPipeline``
-- ``GPUCompactedIndices``
+- ``GPUMatrixMultiplier``

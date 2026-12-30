@@ -34,9 +34,12 @@ public final class MetalDevice: GPUDevice {
     private var pending: [(ticket: UInt64, commands: any MTLCommandBuffer)] = []
     /// What was released while the GPU may have worked with it.
     private var released: [(ticket: UInt64, object: any MTLAllocation)] = []
-    /// Power-of-two resident `MTLBuffer` pool: avoids repeated `makeBuffer` syscalls and `MTLResidencySet.commit()` rebuilds.
-    private var bufferPool: [any MTLBuffer] = []
-    private var poolBytes = 0
+    /// Arrays that nobody has any more, for the next that need as much. It saves telling Metal of them each time. The oldest come first.
+    private var spare: [any MTLBuffer] = [], spareSize = 0
+    private static let mostSpare = 64 << 20
+    /// How many arrays were made so far, with those that were made before.
+    private(set) var made = 0
+    private var isRecording = false
     private var libraries: [String: any MTLLibrary] = [:]
     private var temporaries = Temporaries()
 
@@ -58,38 +61,26 @@ public final class MetalDevice: GPUDevice {
 
     // MARK: - Memory
 
-    private static func bucketSize(_ byteCount: Int) -> Int {
-        let n = max(byteCount, 16)
-        return 1 << (Int.bitWidth - (n - 1).leadingZeroBitCount)
-    }
-
     private func keep(_ object: any MTLAllocation) { resident?.addAllocation(object); isNew = true }
     /// Lets go of something once the GPU is done with everything that was submitted.
-    private func drop(_ object: any MTLAllocation) { released.append((submitted, object)); clean() }
+    private func drop(_ object: any MTLAllocation) { released.append((isRecording ? submitted + 1 : submitted, object)); clean() }
     private func clean() {
         let done = progress.done
         pending.removeAll { $0.ticket <= done }
         released.removeAll { r in
             if r.ticket > done { return false }
-            if let buf = r.object as? any MTLBuffer,
-               bufferPool.count < 64,
-               poolBytes + buf.length <= 64 * 1024 * 1024 {
-                bufferPool.append(buf)
-                poolBytes += buf.length
-                return true
-            }
-            resident?.removeAllocation(r.object); isNew = true
+            if let b = r.object as? any MTLBuffer, b.length <= Self.mostSpare / 2 { spare.append(b); spareSize += b.length } else { forget(r.object) }
             return true
         }
+        while spareSize > Self.mostSpare { let b = spare.removeFirst(); spareSize -= b.length; forget(b) }
     }
+    private func forget(_ object: any MTLAllocation) { resident?.removeAllocation(object); isNew = true }
     private func allocate(_ byteCount: Int) throws(GPUError) -> any MTLBuffer {
-        let cap = Self.bucketSize(byteCount)
-        if let idx = bufferPool.firstIndex(where: { $0.length == cap }) {
-            let reused = bufferPool.remove(at: idx)
-            poolBytes -= reused.length
-            return reused
-        }
-        guard let made = device.makeBuffer(length: cap, options: [.storageModeShared, hasBarriers ? .hazardTrackingModeUntracked : .hazardTrackingModeTracked]) else { throw .outOfMemory }
+        made += 1
+        // Up to an eighth more, so that there are fewer sizes.
+        let step = max(16, 1 << (Int.bitWidth - 4 - max(byteCount, 16).leadingZeroBitCount)), size = (max(byteCount, 16) + step - 1) & ~(step - 1)
+        if let i = spare.lastIndex(where: { $0.length == size }) { spareSize -= size; return spare.remove(at: i) }
+        guard let made = device.makeBuffer(length: size, options: [.storageModeShared, hasBarriers ? .hazardTrackingModeUntracked : .hazardTrackingModeTracked]) else { throw .outOfMemory }
         keep(made)
         return made
     }
@@ -107,14 +98,14 @@ public final class MetalDevice: GPUDevice {
         guard bytes.byteCount <= array.count, metal_get(try buffers.find(array.id), array.byteOffset, &bytes) else { throw .badHandle }
     }
     /// Reads or changes values where they are, without a copy. The GPU must not be working with them.
-    public func withContents<T: ConvertibleFromBytes & ConvertibleToBytes, Result>(of array: GPUArray<T>, _ body: (inout MutableSpan<T>) throws(GPUError) -> Result) throws(GPUError) -> Result {
+    public func withContents<T: ConvertibleFromBytes & ConvertibleToBytes, Result>(of array: GPUArray<T>, _ body: (inout MutableSpan<T>) -> Result) throws(GPUError) -> Result {
         let buffer = try buffers.find(array.id)
         guard array.byteOffset + array.byteCount <= buffer.length else { throw .badHandle }
         // The buffer stays until the end, even if `body` releases it.
-        return try withExtendedLifetime(buffer) { () throws(GPUError) -> Result in
+        return withExtendedLifetime(buffer) {
             let owner: InlineArray<1, UInt8> = [0]
             var bytes = metal_contents(owner.span.bytes, buffer, array.byteOffset, array.byteCount), span = MutableSpan<T>(mutating: &bytes)
-            return try body(&span)
+            return body(&span)
         }
     }
     public func temporary(_ bytes: RawSpan) throws(GPUError) -> GPUPointer<UInt8> {
@@ -174,12 +165,8 @@ public final class MetalDevice: GPUDevice {
     // MARK: - Shaders
 
     private func library(_ source: String) throws(GPUError) -> any MTLLibrary {
-        if let cached = libraries[source] { return cached }
-        do {
-            let compiled = try device.makeLibrary(source: source, options: nil)
-            libraries[source] = compiled
-            return compiled
-        } catch { throw .badShader(error.localizedDescription) }
+        if let known = libraries[source] { return known }
+        do { let l = try device.makeLibrary(source: source, options: nil); libraries[source] = l; return l } catch { throw .badShader(error.localizedDescription) }
     }
     private func function(_ name: String, in library: any MTLLibrary) throws(GPUError) -> any MTLFunction {
         guard let f = library.makeFunction(name: name) else { throw .badShader("There is no function \(name). There are: \(library.functionNames.joined(separator: ", ")).") }
@@ -220,6 +207,8 @@ public final class MetalDevice: GPUDevice {
         guard let buffer = queue.makeCommandBufferWithUnretainedReferences() else { throw .failed }
         var commands = MetalCommands(device: self, buffer: buffer)
         // An encoder that isn't ended must not go away.
+        isRecording = true
+        defer { isRecording = false }
         do { try record(&commands); commands.end() } catch { commands.end(); throw error }
         if isNew { resident?.commit(); isNew = false }
         submitted += 1

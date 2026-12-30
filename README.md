@@ -26,7 +26,7 @@ let results = try gpu.values(of: to)
 
 - **Arguments**: they are laid out as the shader expects them. If one is missing, or is of another type than the shader has declared, you get an error that says what it wants, and not a black picture. It costs one comparison of numbers.
 - **Arrays** know their type and their length. `array[10..<20]` is a part of one, checked, and a shader can get it like the whole.
-- **Lifetimes**: `gpu.temporary(values.span)` is memory for what you submit next, and nobody gives it back. `gpu.release(array)` waits by itself until the GPU is done. A handle that was released throws.
+- **Lifetimes**: `gpu.temporary(values.span)` is memory for what you submit next, and nobody gives it back. `gpu.release(array)` waits by itself until the GPU is done. A handle that was released throws. The memory goes to the next array of about that size, so arrays for a moment cost almost nothing, but a new one isn't empty.
 - **Order**: everything sees what was written before it, also by an earlier `submit`. What needs no results of each other runs `concurrently`:
 
 ```swift
@@ -44,6 +44,31 @@ try gpu.submit { c throws(GPUError) in
 - **Waiting**: `submit` returns at once with a ticket. `await gpu.finish(ticket)` suspends the task, `gpu.wait(for: ticket)` blocks the thread.
 
 Jobs and draws are values, so any code can make them without a GPU at hand. How many there are can also be read from memory that a shader has written (`.found(array)`).
+
+## Running totals, finding, matrices
+
+```swift
+let sums = try GPUScanPipeline(device: gpu, monoid: .sumUInt32)          // or any other way to make one of two
+try sums.scan(input: lengths, output: starts, count: n)
+
+let find = try GPUCompactPipeline(device: gpu)
+let visible = try find.compactIndices(flags: isVisible, count: n)        // the places of all that aren't 0, in order
+
+let multiplier = try GPUMatrixMultiplier(device: gpu)
+let ticket = try multiplier.submitMultiply(a: a, b: b, c: c, rows: 2048, inner: 2048, columns: 2048)
+```
+
+Each can also take down its jobs in a submission of yours (`recordScan(into:…)`), so that the next job works with the result without a trip back. On an M4 Pro, with the trip:
+
+| | GPU | One core |
+| --- | ---: | ---: |
+| Totals of a million numbers | 0.20 ms | 0.27 ms |
+| Totals of three million | 0.28 ms | 0.77 ms |
+| Finding in a million | 0.22 ms | 1.4 ms |
+| 512 × 512 times the same | 0.47 ms | 0.38 ms |
+| 2048 × 2048 times the same | 8.6 ms | 24 ms |
+
+The core multiplies with its matrix unit, see [swift-simd](https://github.com/414141x0/swift-simd).
 
 ## When it is worth it
 
@@ -64,7 +89,7 @@ There is no depth and no multisampling yet. In simulators, shaders can't find te
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.5.0"))
+.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.6.0"))
 ```
 
 and `.product(name: "GPU", package: "swift-gpu")` and `"GPUMetal"` to the target. Needs Swift 6.4 and macOS, iOS, tvOS or visionOS 27. `Tools/audit.sh` compiles the module `GPU` as Embedded Swift.

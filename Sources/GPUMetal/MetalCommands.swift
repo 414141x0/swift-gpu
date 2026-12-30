@@ -14,6 +14,8 @@ public struct MetalCommands: GPUCommands {
     private var encoder: (any MTLComputeCommandEncoder)?
     private var last: UInt32?
     private var isConcurrent = false
+    /// How many arrays there were when the encoder was told of them.
+    private var shown = 0
 
     init(device: MetalDevice, buffer: any MTLCommandBuffer) { self.device = device; self.buffer = buffer }
 
@@ -21,10 +23,13 @@ public struct MetalCommands: GPUCommands {
 
     /// The encoder for jobs, which stays open from one to the next.
     private mutating func open() throws(GPUError) -> any MTLComputeCommandEncoder {
-        if let encoder { return encoder }
+        if let encoder {
+            if !device.hasBarriers, shown != device.made { device.show(encoder); shown = device.made }
+            return encoder
+        }
         guard let e = buffer.makeComputeCommandEncoder(dispatchType: isConcurrent ? .concurrent : .serial) else { throw .failed }
         if device.hasBarriers { e.barrier(afterQueueStages: [.dispatch, .blit, .fragment], beforeStages: .dispatch) }
-        device.show(e)
+        device.show(e); shown = device.made
         encoder = e
         return e
     }
@@ -40,14 +45,11 @@ public struct MetalCommands: GPUCommands {
         // As wide as the GPU works at once, and in squares where there are rows.
         let wide = kernel.wide, most = kernel.most
         switch job.count {
+        case .exactly(let n) where job.groupSize > 0:
+            guard job.groupSize <= most else { throw .badShader("Only \(most) run together, not \(job.groupSize).") }
+            e.dispatchThreadgroups(MTLSize(width: (n.x + job.groupSize - 1) / job.groupSize, height: n.y, depth: n.z), threadsPerThreadgroup: MTLSize(width: job.groupSize, height: 1, depth: 1))
         case .exactly(let n):
-            if job.groupSize > 0 {
-                let g = job.groupSize
-                let groups = (n.x + g - 1) / g
-                e.dispatchThreadgroups(MTLSize(width: groups, height: n.y, depth: n.z), threadsPerThreadgroup: MTLSize(width: g, height: 1, depth: 1))
-            } else {
-                e.dispatchThreads(MTLSize(width: n.x, height: n.y, depth: n.z), threadsPerThreadgroup: n.y > 1 ? MTLSize(width: wide, height: max(most / wide, 1), depth: 1) : MTLSize(width: most, height: 1, depth: 1))
-            }
+            e.dispatchThreads(MTLSize(width: n.x, height: n.y, depth: n.z), threadsPerThreadgroup: n.y > 1 ? MTLSize(width: wide, height: max(most / wide, 1), depth: 1) : MTLSize(width: most, height: 1, depth: 1))
         case .found(let a):
             guard a.count >= 3 else { throw .badHandle }
             e.dispatchThreadgroups(indirectBuffer: try device.buffers.find(a.id), indirectBufferOffset: a.byteOffset, threadsPerThreadgroup: MTLSize(width: wide, height: 1, depth: 1))

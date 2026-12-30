@@ -167,5 +167,52 @@ struct MetalTests {
         try gpu.wait(for: gpu.submit { c throws(GPUError) in try c.run(GPUJob(kernel, count: 4, GPUArguments(floats, floats, Float(1)))) })
         #expect(try gpu.values(of: floats) == [1, 1, 1, 1])
     }
+
+    @Test("Running totals are those of a loop", arguments: [1, 4, 5, 1023, 1024, 1025, 100_000, 1_048_577])
+    func scan(n: Int) throws {
+        guard let gpu = try? MetalDevice() else { return }
+        let values = (0..<n).map { UInt32($0 &* 7919 % 9) }, input = try gpu.makeArray(values.span), output = try gpu.makeArray(of: UInt32.self, count: n)
+        // The last one that isn't 0: here the order counts.
+        let last = GPUMonoid("uint", identity: "0", combine: "return b != 0 ? b : a;"), sum = try GPUScanPipeline(device: gpu, monoid: .sumUInt32), latest = try GPUScanPipeline(device: gpu, monoid: last)
+        for exclusive in [true, false] {
+            func totals(_ f: (UInt32, UInt32) -> UInt32) -> [UInt32] { var t: UInt32 = 0; return values.map { let before = t; t = f(t, $0); return exclusive ? before : t } }
+            try sum.scan(input: input, output: output, count: n, exclusive: exclusive)
+            #expect(try gpu.values(of: output) == totals { $0 + $1 })
+            try latest.scan(input: input, output: output, count: n, exclusive: exclusive)
+            #expect(try gpu.values(of: output) == totals { $1 != 0 ? $1 : $0 })
+        }
+        // Flags may be any numbers.
+        let found = try GPUCompactPipeline(device: gpu).compactIndices(flags: input, count: n)
+        #expect(try gpu.values(of: found) == values.indices.filter { values[$0] != 0 }.map { UInt32($0) })
+        #expect(throws: GPUError.badHandle) { try sum.scan(input: input, output: output, count: n + 1) }
+    }
+    @Test("Products of matrices are right", arguments: [[1, 1, 1], [5, 9, 3], [65, 97, 51], [128, 32, 200]])
+    func multiply(size: [Int]) throws {
+        guard let gpu = try? MetalDevice() else { return }
+        let (rows, inner, columns) = (size[0], size[1], size[2])
+        let a = (0..<rows * inner).map { Float($0 * 7919 % 17) - 8 }, b = (0..<inner * columns).map { Float($0 * 104_729 % 13) - 6 }
+        var c = [Float](repeating: 1, count: rows * columns)
+        let out = try gpu.makeArray(c.span), m = try GPUMatrixMultiplier(device: gpu), first = rows / 3
+        for r in first..<rows { for k in 0..<inner { for i in 0..<columns { c[r * columns + i] += a[r * inner + k] * b[k * columns + i] } } }
+        // The rows from the first third on, added to what is there.
+        try gpu.wait(for: m.submitMultiply(a: gpu.makeArray(a.span), b: gpu.makeArray(b.span), c: out, rows: rows - first, inner: inner, columns: columns, rowOffset: first, accumulate: true))
+        #expect(try gpu.values(of: out) == c)
+    }
+    @Test("What is released while it is taken down stays until it is done")
+    func releaseEarly() throws {
+        guard let gpu = try? MetalDevice() else { return }
+        let kernel = try gpu.makeKernel(source: Self.scale, function: "scale"), n = 50_000, from = try gpu.makeArray([Float](repeating: 1, count: n).span)
+        var outs: [GPUArray<Float>] = []
+        try gpu.wait(for: gpu.submit { c throws(GPUError) in
+            for i in 0..<20 {
+                let middle = try gpu.makeArray(of: Float.self, count: n), to = try gpu.makeArray(of: Float.self, count: n)
+                try c.run(GPUJob(kernel, count: n, GPUArguments(from, middle, Float(i))))
+                gpu.release(middle)
+                try c.run(GPUJob(kernel, count: n, GPUArguments(middle, to, Float(2))))
+                outs.append(to)
+            }
+        })
+        for (i, o) in outs.enumerated() { #expect(try gpu.values(of: o).allSatisfy { $0 == Float(i + 1) * 2 + 1 }) }
+    }
 }
 #endif
