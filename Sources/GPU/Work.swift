@@ -44,9 +44,12 @@ public struct GPUPipelineDescriptor: Hashable, Sendable {
     public var count: GPUCount
     /// The struct that it gets as its first buffer.
     public var arguments: GPUArguments
+    /// How many run together and share memory, for functions that count on it. All groups are whole then: the function is also called for what is
+    /// left of the last one. 0 leaves it to the device.
+    public var groupSize = 0
 
     @inlinable public init(_ kernel: GPUKernel, count: GPUCount, _ arguments: consuming GPUArguments) { self.kernel = kernel; self.count = count; self.arguments = arguments }
-    @inlinable public init(_ kernel: GPUKernel, count: Int, _ arguments: consuming GPUArguments) { self.init(kernel, count: .exactly(SIMD3(count, 1, 1)), arguments) }
+    @inlinable public init(_ kernel: GPUKernel, count: Int, groupSize: Int = 0, _ arguments: consuming GPUArguments) { self.init(kernel, count: .exactly(SIMD3(count, 1, 1)), arguments); self.groupSize = groupSize }
     @inlinable public init(_ kernel: GPUKernel, width: Int, height: Int, _ arguments: consuming GPUArguments) { self.init(kernel, count: .exactly(SIMD3(width, height, 1)), arguments) }
 }
 

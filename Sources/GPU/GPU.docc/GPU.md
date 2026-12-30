@@ -56,3 +56,10 @@ This module knows no particular GPU. Write functions for `some GPUDevice`, and p
 - ``GPUPass``
 - ``GPUCount``
 - ``GPUTicket``
+
+### What others are made of
+
+- ``GPUScanPipeline``
+- ``GPUMonoid``
+- ``GPUCompactPipeline``
+- ``GPUMatrixMultiplier``

@@ -11,6 +11,7 @@ public protocol GPUDevice: AnyObject {
 
     // MARK: Memory
 
+    /// What is in it is left from before.
     func makeArray<T>(of type: T.Type, count: Int) throws(GPUError) -> GPUArray<T>
     /// Copies bytes into an array. The GPU must not be reading them.
     func write(_ bytes: RawSpan, to array: GPUArray<UInt8>) throws(GPUError)

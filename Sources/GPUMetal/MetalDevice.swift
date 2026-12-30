@@ -34,6 +34,13 @@ public final class MetalDevice: GPUDevice {
     private var pending: [(ticket: UInt64, commands: any MTLCommandBuffer)] = []
     /// What was released while the GPU may have worked with it.
     private var released: [(ticket: UInt64, object: any MTLAllocation)] = []
+    /// Arrays that nobody has any more, for the next that need as much. It saves telling Metal of them each time. The oldest come first.
+    private var spare: [any MTLBuffer] = [], spareSize = 0
+    private static let mostSpare = 64 << 20
+    /// How many arrays were made so far, with those that were made before.
+    private(set) var made = 0
+    private var isRecording = false
+    private var libraries: [String: any MTLLibrary] = [:]
     private var temporaries = Temporaries()
 
     /// - Parameter device: The one the system prefers, unless told otherwise.
@@ -56,18 +63,24 @@ public final class MetalDevice: GPUDevice {
 
     private func keep(_ object: any MTLAllocation) { resident?.addAllocation(object); isNew = true }
     /// Lets go of something once the GPU is done with everything that was submitted.
-    private func drop(_ object: any MTLAllocation) { released.append((submitted, object)); clean() }
+    private func drop(_ object: any MTLAllocation) { released.append((isRecording ? submitted + 1 : submitted, object)); clean() }
     private func clean() {
         let done = progress.done
         pending.removeAll { $0.ticket <= done }
         released.removeAll { r in
             if r.ticket > done { return false }
-            resident?.removeAllocation(r.object); isNew = true
+            if let b = r.object as? any MTLBuffer, b.length <= Self.mostSpare / 2 { spare.append(b); spareSize += b.length } else { forget(r.object) }
             return true
         }
+        while spareSize > Self.mostSpare { let b = spare.removeFirst(); spareSize -= b.length; forget(b) }
     }
+    private func forget(_ object: any MTLAllocation) { resident?.removeAllocation(object); isNew = true }
     private func allocate(_ byteCount: Int) throws(GPUError) -> any MTLBuffer {
-        guard let made = device.makeBuffer(length: max(byteCount, 16), options: [.storageModeShared, hasBarriers ? .hazardTrackingModeUntracked : .hazardTrackingModeTracked]) else { throw .outOfMemory }
+        made += 1
+        // Up to an eighth more, so that there are fewer sizes.
+        let step = max(16, 1 << (Int.bitWidth - 4 - max(byteCount, 16).leadingZeroBitCount)), size = (max(byteCount, 16) + step - 1) & ~(step - 1)
+        if let i = spare.lastIndex(where: { $0.length == size }) { spareSize -= size; return spare.remove(at: i) }
+        guard let made = device.makeBuffer(length: size, options: [.storageModeShared, hasBarriers ? .hazardTrackingModeUntracked : .hazardTrackingModeTracked]) else { throw .outOfMemory }
         keep(made)
         return made
     }
@@ -152,7 +165,8 @@ public final class MetalDevice: GPUDevice {
     // MARK: - Shaders
 
     private func library(_ source: String) throws(GPUError) -> any MTLLibrary {
-        do { return try device.makeLibrary(source: source, options: nil) } catch { throw .badShader(error.localizedDescription) }
+        if let known = libraries[source] { return known }
+        do { let l = try device.makeLibrary(source: source, options: nil); libraries[source] = l; return l } catch { throw .badShader(error.localizedDescription) }
     }
     private func function(_ name: String, in library: any MTLLibrary) throws(GPUError) -> any MTLFunction {
         guard let f = library.makeFunction(name: name) else { throw .badShader("There is no function \(name). There are: \(library.functionNames.joined(separator: ", ")).") }
@@ -193,6 +207,8 @@ public final class MetalDevice: GPUDevice {
         guard let buffer = queue.makeCommandBufferWithUnretainedReferences() else { throw .failed }
         var commands = MetalCommands(device: self, buffer: buffer)
         // An encoder that isn't ended must not go away.
+        isRecording = true
+        defer { isRecording = false }
         do { try record(&commands); commands.end() } catch { commands.end(); throw error }
         if isNew { resident?.commit(); isNew = false }
         submitted += 1
