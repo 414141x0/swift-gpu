@@ -90,7 +90,12 @@ struct Temporaries {
 
 final class Pipeline {
     let state: any MTLRenderPipelineState, wants: Wants
-    init(_ state: any MTLRenderPipelineState, _ wants: Wants) { self.state = state; self.wants = wants }
+    /// How many threads groups have, if it makes meshes.
+    let mesh: (threads: MTLSize, object: MTLSize)?
+    init(_ state: any MTLRenderPipelineState, _ wants: Wants, _ d: GPUPipelineDescriptor) {
+        self.state = state; self.wants = wants
+        mesh = d.mesh.map { (MTLSize(width: max($0.meshThreads, 1), height: 1, depth: 1), MTLSize(width: max($0.objectThreads, 1), height: 1, depth: 1)) }
+    }
 }
 final class Kernel {
     let state: any MTLComputePipelineState, wants: Wants
@@ -114,7 +119,14 @@ struct Wants {
             return
         }
     }
-    private mutating func add(_ s: MTLStructType, _ all: inout GPUShape) { for m in s.members { names += "\(m.name) "; add(m.dataType, m.structType(), m.arrayType(), m.pointerType(), &all) } }
+    private mutating func add(_ s: MTLStructType, _ all: inout GPUShape) {
+        for m in s.members {
+            names += "\(m.name) "
+            add(m.dataType, m.structType(), m.arrayType(), m.pointerType(), &all)
+            // Where a shader may write, it must have been given something to write to.
+            if let access = m.pointerType()?.access ?? m.textureReferenceType()?.access, access != .readOnly { all.changeLast() }
+        }
+    }
     private mutating func add(_ type: MTLDataType, _ s: MTLStructType?, _ a: MTLArrayType?, _ p: MTLPointerType?, _ all: inout GPUShape) {
         if let s { return add(s, &all) }
         if let a { for _ in 0..<a.arrayLength { add(a.elementType, a.elementStructType(), a.element(), a.elementPointerType(), &all) }; return }
@@ -128,11 +140,15 @@ struct Wants {
         case .uint: .uint; case .uint2: .uint2; case .uint3: .uint3; case .uint4: .uint4
         case .int: .int; case .int2: .int2; case .int3: .int3; case .int4: .int4
         // A texture is its number. Where shaders can't find it by that, they declare a `ulong` in its place.
-        case .ulong, .texture: .ulong
+        case .ulong, .texture, .sampler: .ulong
         default: .other
         }
     }
-    func fit(_ a: borrowing GPUArguments) -> Bool { shape == nil || shape!.fits(a.shape) && (a.byteCount + 15) & ~15 >= size }
+    func check(_ a: borrowing GPUArguments) throws(GPUError) {
+        guard let shape else { return }
+        if shape.changesWhatIsLent(a.shape) { throw .badArguments("The shader could write to something that it was only given to read. Declare it as const there. It has \(names)") }
+        if !shape.fits(a.shape) || (a.byteCount + 15) & ~15 < size { throw .badArguments(names) }
+    }
 }
 
 extension MetalDevice {

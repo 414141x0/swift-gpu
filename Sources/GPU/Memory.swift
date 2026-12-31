@@ -53,14 +53,6 @@ public struct GPUTexture: Hashable, BitwiseCopyable, Sendable {
     @inlinable public static var none: Self { Self(id: .max, address: 0) }
 }
 
-public enum GPUPixelFormat: UInt8, Sendable {
-    case rgba8, bgra8, r8, rgba16Float, r16, rg8, r32Float
-
-    public var bytesPerPixel: Int {
-        switch self { case .r8: 1; case .r16, .rg8: 2; case .rgba8, .bgra8, .r32Float: 4; case .rgba16Float: 8 }
-    }
-}
-
 /// A point in the work of the GPU. When it gets there, all that was submitted up to then is done.
 public struct GPUTicket: Comparable, Hashable, BitwiseCopyable, Sendable {
     public let value: UInt64

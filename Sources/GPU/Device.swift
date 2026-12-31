@@ -20,19 +20,22 @@ public protocol GPUDevice: AnyObject {
     /// Copies bytes to the GPU for what is submitted next. Nobody has to give them back: the memory is used again when the GPU is done with it.
     /// - Returns: A place that is a multiple of 16.
     func temporary(_ bytes: RawSpan) throws(GPUError) -> GPUPointer<UInt8>
+    /// Reads or changes values where they are, without a copy. The GPU must not be working with them.
+    func withContents<T: ConvertibleFromBytes & ConvertibleToBytes, Result>(of array: GPUArray<T>, _ body: (inout MutableSpan<T>) -> Result) throws(GPUError) -> Result
     /// Gives an array back, or all that it is a part of. If the GPU still works with it, this happens as soon as it doesn't.
     func release<T>(_ array: GPUArray<T>)
 
     // MARK: Pictures
 
-    /// - Parameter isWritable: Whether kernels write into it. The GPU then keeps it in a way that takes a little longer to read.
-    func makeTexture(width: Int, height: Int, format: GPUPixelFormat, isWritable: Bool) throws(GPUError) -> GPUTexture
+    func makeTexture(_ descriptor: GPUTextureDescriptor) throws(GPUError) -> GPUTexture
     /// Replaces part of a texture with rows of pixels that start `bytesPerRow` apart.
     func write(_ pixels: RawSpan, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError)
     /// All pixels, row by row. Wait for what draws them first.
     func pixels(of texture: GPUTexture) throws(GPUError) -> [UInt8]
     /// Gives a texture back, as soon as the GPU doesn't work with it any more.
     func release(_ texture: GPUTexture)
+    /// The same description gives the same sampler, so there is nothing to give back.
+    func makeSampler(_ descriptor: GPUSamplerDescriptor) throws(GPUError) -> GPUSampler
 
     // MARK: Shaders
 
@@ -40,7 +43,8 @@ public protocol GPUDevice: AnyObject {
     /// - Parameters:
     ///   - source: In the language of the device.
     ///   - function: The name of a function in it that computes.
-    func makeKernel(source: String, function: String) throws(GPUError) -> GPUKernel
+    ///   - constants: What is known when the shader is compiled, so that it needn't ask for it each time. The first is number 0.
+    func makeKernel(source: String, function: String, constants: [GPUConstant]) throws(GPUError) -> GPUKernel
 
     // MARK: Work
 
@@ -49,6 +53,8 @@ public protocol GPUDevice: AnyObject {
     func submit(_ record: (inout Commands) throws(GPUError) -> Void) throws(GPUError) -> GPUTicket
     /// Blocks the thread until the GPU gets there.
     func wait(for ticket: GPUTicket) throws(GPUError)
+    /// Blocks the thread until the GPU has nothing left to do. If something went wrong, those who wait for it are still told.
+    func waitUntilIdle()
     /// Suspends the task until the GPU gets there.
     func finish(_ ticket: GPUTicket) async throws(GPUError)
     /// How many seconds the GPU worked on what was done last.
@@ -72,21 +78,37 @@ public protocol GPUCommands {
     mutating func run(_ job: borrowing GPUJob) throws(GPUError)
     /// Jobs that don't need each other's results. The GPU does as many at a time as it can.
     mutating func concurrently(_ body: (inout Self) throws(GPUError) -> Void) throws(GPUError)
-    /// Draws into a texture.
-    /// - Parameter clearColor: What the texture is filled with first. `nil` keeps what is there.
-    mutating func draw(into target: GPUTexture, clearColor: SIMD4<Float>?, _ body: (inout Drawing) throws(GPUError) -> Void) throws(GPUError)
+    /// What comes after this sees what was written before it. Only needed inside of `concurrently`.
+    mutating func barrier() throws(GPUError)
+    /// Draws into textures.
+    mutating func draw(into targets: GPUTargets, _ body: (inout Drawing) throws(GPUError) -> Void) throws(GPUError)
     /// Copies as much as there is in `from`.
     mutating func copy(_ from: GPUArray<UInt8>, to: GPUArray<UInt8>) throws(GPUError)
+    /// Fills one level and layer of a texture with rows of pixels that start `bytesPerRow` apart.
+    mutating func copy(_ from: GPUArray<UInt8>, bytesPerRow: Int, to texture: GPUTexture, level: Int, layer: Int) throws(GPUError)
+    /// Takes the pixels of one level and layer out of a texture.
+    mutating func copy(_ texture: GPUTexture, level: Int, layer: Int, to: GPUArray<UInt8>, bytesPerRow: Int) throws(GPUError)
+    /// Makes the smaller levels of a texture from its first one.
+    mutating func makeLevels(of texture: GPUTexture) throws(GPUError)
 }
-/// Takes down what goes into one texture.
+/// Takes down what one pass draws.
 public protocol GPUDrawing {
     /// Goes over everything before it.
     mutating func draw(_ draw: borrowing GPUDraw) throws(GPUError)
     /// Leaves out what later draws would paint outside of a rectangle, in pixels.
     mutating func clip(x: Int, y: Int, width: Int, height: Int)
+    /// Where what comes now goes, in pixels. At first that is everywhere.
+    mutating func viewport(x: Float, y: Float, width: Float, height: Float)
 }
 
 extension GPUCommands {
+    /// Draws into a texture.
+    /// - Parameter clearColor: What the texture is filled with first. `nil` keeps what is there.
+    @inlinable public mutating func draw(into target: GPUTexture, clearColor: SIMD4<Float>?, _ body: (inout Drawing) throws(GPUError) -> Void) throws(GPUError) {
+        try draw(into: GPUTargets(target, clearColor: clearColor), body)
+    }
+    @inlinable public mutating func copy(_ from: GPUArray<UInt8>, bytesPerRow: Int, to texture: GPUTexture) throws(GPUError) { try copy(from, bytesPerRow: bytesPerRow, to: texture, level: 0, layer: 0) }
+    @inlinable public mutating func copy(_ texture: GPUTexture, to: GPUArray<UInt8>, bytesPerRow: Int) throws(GPUError) { try copy(texture, level: 0, layer: 0, to: to, bytesPerRow: bytesPerRow) }
     @inlinable public mutating func draw(_ pass: GPUPass) throws(GPUError) {
         try draw(into: pass.target, clearColor: pass.clearColor) { d throws(GPUError) in for one in pass.draws { try d.draw(one) } }
     }
@@ -119,7 +141,14 @@ extension GPUDevice {
         try write(pixels.bytes, bytesPerRow: bytesPerRow, to: texture, x: x, y: y, width: width, height: height)
     }
 
-    @inlinable public func makeTexture(width: Int, height: Int, format: GPUPixelFormat) throws(GPUError) -> GPUTexture { try makeTexture(width: width, height: height, format: format, isWritable: false) }
+    /// - Parameter isWritable: Whether kernels write into it. The GPU then keeps it in a way that takes a little longer to read.
+    @inlinable public func makeTexture(width: Int, height: Int, format: GPUPixelFormat, isWritable: Bool = false) throws(GPUError) -> GPUTexture {
+        try makeTexture(GPUTextureDescriptor(width: width, height: height, format: format, isWritable: isWritable))
+    }
+
+    // MARK: Shaders
+
+    @inlinable public func makeKernel(source: String, function: String) throws(GPUError) -> GPUKernel { try makeKernel(source: source, function: function, constants: []) }
 
     // MARK: Work
 

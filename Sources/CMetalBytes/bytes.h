@@ -58,12 +58,26 @@ static inline bool metal_set_job_arguments(id<MTLComputeCommandEncoder> _Nonnull
     [to setBytes:bytes length:(NSUInteger)n atIndex:0];
     return true;
 }
+/// The same for functions that make meshes. Those that a pipeline doesn't have don't mind.
+static inline bool metal_set_mesh_arguments(id<MTLRenderCommandEncoder> _Nonnull to, const void *_Nonnull __sized_by(n) bytes __noescape, long n) {
+    if (n <= 0 || n > 4096) return false;
+    [to setObjectBytes:bytes length:(NSUInteger)n atIndex:0];
+    [to setMeshBytes:bytes length:(NSUInteger)n atIndex:0];
+    [to setFragmentBytes:bytes length:(NSUInteger)n atIndex:0];
+    return true;
+}
+/// Says what number `index` of a shader's constants is. All types it can be have four bytes or fewer.
+static inline void metal_set_constant(MTLFunctionConstantValues *_Nonnull to, uint32_t bits, MTLDataType type, long index) {
+    [to setConstantValue:&bits type:type atIndex:(NSUInteger)index];
+}
 /// Bytes of a buffer, from a place on. They are only there as long as `owner`, which has nothing else to do with them: the buffer must stay as long.
 static inline void *_Nonnull __sized_by(n) metal_contents(const void *_Nonnull __sized_by(one) owner __lifetimebound, long one, id<MTLBuffer> _Nonnull of, long offset, long n) {
+    (void)owner; (void)one;
     long size = (long)of.length;
     if (offset < 0 || n < 0 || n > size || offset > size - n) __builtin_trap();
     return (char *)of.contents + offset;
 }
 /// The number by which shaders know a texture.
 static inline uint64_t metal_address(id<MTLTexture> _Nonnull t) { return t.gpuResourceID._impl; }
+static inline uint64_t metal_sampler_address(id<MTLSamplerState> _Nonnull s) { return s.gpuResourceID._impl; }
 #endif

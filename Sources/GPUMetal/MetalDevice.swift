@@ -41,6 +41,9 @@ public final class MetalDevice: GPUDevice {
     private(set) var made = 0
     private var isRecording = false
     private var libraries: [String: any MTLLibrary] = [:]
+    private var samplers: [GPUSamplerDescriptor: any MTLSamplerState] = [:]
+    private var depthStates: [DepthState: any MTLDepthStencilState] = [:]
+    private struct DepthState: Hashable { var depth: GPUDepth, stencil: GPUStencil? }
     private var temporaries = Temporaries()
 
     /// - Parameter device: The one the system prefers, unless told otherwise.
@@ -117,14 +120,28 @@ public final class MetalDevice: GPUDevice {
 
     // MARK: - Textures
 
-    public func makeTexture(width: Int, height: Int, format: GPUPixelFormat, isWritable: Bool) throws(GPUError) -> GPUTexture {
-        guard let made = device.makeTexture(descriptor: describe(width, height, format, isWritable)) else { throw .outOfMemory }
-        return add(made, format)
+    public func makeTexture(_ descriptor: GPUTextureDescriptor) throws(GPUError) -> GPUTexture {
+        guard let made = device.makeTexture(descriptor: describe(descriptor)) else { throw .outOfMemory }
+        return add(made, descriptor.format)
     }
-    private func describe(_ width: Int, _ height: Int, _ format: GPUPixelFormat, _ isWritable: Bool) -> MTLTextureDescriptor {
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format.metal, width: max(width, 1), height: max(height, 1), mipmapped: false)
-        d.usage = isWritable ? [.renderTarget, .shaderRead, .shaderWrite] : [.renderTarget, .shaderRead]
-        d.storageMode = .shared; d.hazardTrackingMode = hasBarriers ? .untracked : .tracked
+    private func describe(_ t: GPUTextureDescriptor) -> MTLTextureDescriptor {
+        let d = MTLTextureDescriptor()
+        d.pixelFormat = t.format.metal; d.width = max(t.width, 1); d.height = max(t.height, 1)
+        d.mipmapLevelCount = min(max(t.levels, 1), t.allLevels); d.sampleCount = max(t.sampleCount, 1)
+        switch t.shape {
+        case .flat: d.textureType = t.sampleCount > 1 ? .type2DMultisample : .type2D
+        case .layers(let n): d.textureType = t.sampleCount > 1 ? .type2DMultisampleArray : .type2DArray; d.arrayLength = max(n, 1)
+        case .cube: d.textureType = .typeCube
+        case .volume(let depth): d.textureType = .type3D; d.depth = max(depth, 1)
+        }
+        let isPassOnly = t.storage == .passOnly
+        d.usage = isPassOnly ? .renderTarget : t.isWritable ? [.renderTarget, .shaderRead, .shaderWrite] : [.renderTarget, .shaderRead]
+        switch t.storage ?? (t.format.isDepth || t.sampleCount > 1 ? .gpuOnly : .shared) {
+        case .shared: d.storageMode = .shared
+        case .gpuOnly: d.storageMode = .private
+        case .passOnly: d.storageMode = .memoryless
+        }
+        d.hazardTrackingMode = hasBarriers ? .untracked : .tracked
         return d
     }
     private func add(_ texture: any MTLTexture, _ format: GPUPixelFormat) -> GPUTexture {
@@ -141,7 +158,7 @@ public final class MetalDevice: GPUDevice {
     public func makeTexture(sharing surface: IOSurface, plane: Int = 0, format: GPUPixelFormat, isWritable: Bool = false) throws(GPUError) -> GPUTexture {
         let isPlanar = surface.planeCount > 0
         guard plane >= 0, plane < max(surface.planeCount, 1) else { throw .badHandle }
-        let d = describe(isPlanar ? surface.widthOfPlane(at: plane) : surface.width, isPlanar ? surface.heightOfPlane(at: plane) : surface.height, format, isWritable)
+        let d = describe(GPUTextureDescriptor(width: isPlanar ? surface.widthOfPlane(at: plane) : surface.width, height: isPlanar ? surface.heightOfPlane(at: plane) : surface.height, format: format, isWritable: isWritable))
         guard let made = device.makeTexture(descriptor: d, iosurface: surface, plane: plane) else { throw .badHandle }
         return add(made, format)
     }
@@ -149,10 +166,11 @@ public final class MetalDevice: GPUDevice {
 
     public func write(_ pixels: RawSpan, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError) {
         let (to, format) = try textures.find(texture.id)
-        guard metal_replace(to, x, y, width, height, format.bytesPerPixel, bytesPerRow, pixels) else { throw .badHandle }
+        guard to.storageMode == .shared, metal_replace(to, x, y, width, height, format.bytesPerPixel, bytesPerRow, pixels) else { throw .badHandle }
     }
     public func pixels(of texture: GPUTexture) throws(GPUError) -> [UInt8] {
         let (from, format) = try textures.find(texture.id)
+        guard from.storageMode == .shared, from.textureType == .type2D else { throw .badHandle }
         var out = [UInt8](repeating: 0, count: from.width * from.height * format.bytesPerPixel)
         do {
             var span = out.mutableSpan, bytes = span.mutableBytes
@@ -162,15 +180,59 @@ public final class MetalDevice: GPUDevice {
     }
     public func release(_ texture: GPUTexture) { if let t = textures.remove(texture.id) { drop(t.texture) } }
 
+    public func makeSampler(_ s: GPUSamplerDescriptor) throws(GPUError) -> GPUSampler {
+        guard hasAddresses else { throw .badShader("Shaders can't find samplers in a simulator. Declare them as constexpr there.") }
+        if let known = samplers[s] { return GPUSampler(address: metal_sampler_address(known)) }
+        let d = MTLSamplerDescriptor()
+        d.minFilter = s.filter == .linear ? .linear : .nearest; d.magFilter = d.minFilter; d.mipFilter = s.levels == .linear ? .linear : .nearest
+        let edge: MTLSamplerAddressMode = switch s.edge { case .clamp: .clampToEdge; case .repeat: .repeat; case .mirror: .mirrorRepeat; case .transparent: .clampToZero }
+        d.sAddressMode = edge; d.tAddressMode = edge; d.rAddressMode = edge
+        d.maxAnisotropy = min(max(s.anisotropy, 1), 16)
+        if let c = s.compare { d.compareFunction = c.metal }
+        d.supportArgumentBuffers = true
+        guard let made = device.makeSamplerState(descriptor: d) else { throw .outOfMemory }
+        samplers[s] = made
+        return GPUSampler(address: metal_sampler_address(made))
+    }
+    /// How a draw looks at depth and stencil. There are few, so each is made once.
+    func depthState(_ depth: GPUDepth, _ stencil: GPUStencil?) throws(GPUError) -> any MTLDepthStencilState {
+        // The number to compare with isn't a part of it.
+        var state = DepthState(depth: depth, stencil: stencil)
+        state.stencil?.reference = 0
+        if let known = depthStates[state] { return known }
+        let d = MTLDepthStencilDescriptor()
+        d.depthCompareFunction = depth.compare.metal; d.isDepthWriteEnabled = depth.writes
+        if let stencil {
+            let s = MTLStencilDescriptor()
+            s.stencilCompareFunction = stencil.compare.metal; s.readMask = UInt32(stencil.mask); s.writeMask = UInt32(stencil.mask)
+            s.depthStencilPassOperation = stencil.pass.metal; s.stencilFailureOperation = stencil.fail.metal; s.depthFailureOperation = stencil.depthFail.metal
+            d.frontFaceStencil = s; d.backFaceStencil = s
+        }
+        guard let made = device.makeDepthStencilState(descriptor: d) else { throw .outOfMemory }
+        depthStates[state] = made
+        return made
+    }
+
     // MARK: - Shaders
 
     private func library(_ source: String) throws(GPUError) -> any MTLLibrary {
         if let known = libraries[source] { return known }
         do { let l = try device.makeLibrary(source: source, options: nil); libraries[source] = l; return l } catch { throw .badShader(error.localizedDescription) }
     }
-    private func function(_ name: String, in library: any MTLLibrary) throws(GPUError) -> any MTLFunction {
-        guard let f = library.makeFunction(name: name) else { throw .badShader("There is no function \(name). There are: \(library.functionNames.joined(separator: ", ")).") }
-        return f
+    /// Uses shaders that were compiled when the program was built, for everything whose `source` is this text. It may be any name.
+    public func adopt(_ library: any MTLLibrary, as source: String) { libraries[source] = library }
+    private func function(_ name: String, in library: any MTLLibrary, _ constants: [GPUConstant]) throws(GPUError) -> any MTLFunction {
+        guard library.functionNames.contains(name) else { throw .badShader("There is no function \(name). There are: \(library.functionNames.joined(separator: ", ")).") }
+        let values = MTLFunctionConstantValues()
+        for (i, c) in constants.enumerated() {
+            switch c {
+            case .bool(let v): metal_set_constant(values, v ? 1 : 0, .bool, i)
+            case .int(let v): metal_set_constant(values, UInt32(bitPattern: v), .int, i)
+            case .uint(let v): metal_set_constant(values, v, .uint, i)
+            case .float(let v): metal_set_constant(values, v.bitPattern, .float, i)
+            }
+        }
+        do { return try library.makeFunction(name: name, constantValues: values) } catch { throw .badShader(error.localizedDescription) }
     }
     /// What a function has declared. Simulators don't know, so arguments aren't checked there.
     private static func bindings(of name: String, in library: any MTLLibrary) -> [any MTLBinding] {
@@ -180,22 +242,44 @@ public final class MetalDevice: GPUDevice {
         library.reflection(functionName: name)?.bindings ?? []
         #endif
     }
-    public func makePipeline(_ descriptor: GPUPipelineDescriptor) throws(GPUError) -> GPUPipeline {
-        let library = try library(descriptor.source), d = MTLRenderPipelineDescriptor()
-        d.vertexFunction = try function(descriptor.vertex, in: library)
-        d.fragmentFunction = try function(descriptor.fragment, in: library)
-        guard let color = d.colorAttachments[0] else { throw .failed }
-        color.pixelFormat = descriptor.target.metal
-        if descriptor.blends {
-            color.isBlendingEnabled = true
-            color.sourceRGBBlendFactor = .one; color.destinationRGBBlendFactor = .oneMinusSourceAlpha
-            color.sourceAlphaBlendFactor = .one; color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+    public func makePipeline(_ p: GPUPipelineDescriptor) throws(GPUError) -> GPUPipeline {
+        let library = try library(p.source), names = (p.mesh.map { [$0.object, $0.mesh] } ?? [p.vertex]) + [p.fragment]
+        let wants = Wants(names.compactMap { $0 }.flatMap { Self.bindings(of: $0, in: library) })
+        let state: any MTLRenderPipelineState
+        if let mesh = p.mesh {
+            let d = MTLMeshRenderPipelineDescriptor()
+            if let object = mesh.object { d.objectFunction = try function(object, in: library, p.constants); d.maxTotalThreadsPerObjectThreadgroup = max(mesh.objectThreads, 1) }
+            d.meshFunction = try function(mesh.mesh, in: library, p.constants)
+            if let fragment = p.fragment { d.fragmentFunction = try function(fragment, in: library, p.constants) }
+            d.maxTotalThreadsPerMeshThreadgroup = max(mesh.meshThreads, 1)
+            describe(d.colorAttachments, p)
+            if let depth = p.depth { d.depthAttachmentPixelFormat = depth.metal; if depth == .depth32FloatStencil8 { d.stencilAttachmentPixelFormat = depth.metal } }
+            d.rasterSampleCount = max(p.sampleCount, 1)
+            do { state = try device.makeRenderPipelineState(descriptor: d, options: []).0 } catch { throw .badShader(error.localizedDescription) }
+        } else {
+            let d = MTLRenderPipelineDescriptor()
+            d.vertexFunction = try function(p.vertex, in: library, p.constants)
+            if let fragment = p.fragment { d.fragmentFunction = try function(fragment, in: library, p.constants) }
+            describe(d.colorAttachments, p)
+            if let depth = p.depth { d.depthAttachmentPixelFormat = depth.metal; if depth == .depth32FloatStencil8 { d.stencilAttachmentPixelFormat = depth.metal } }
+            d.rasterSampleCount = max(p.sampleCount, 1)
+            do { state = try device.makeRenderPipelineState(descriptor: d) } catch { throw .badShader(error.localizedDescription) }
         }
-        let wants = Wants([descriptor.vertex, descriptor.fragment].flatMap { Self.bindings(of: $0, in: library) })
-        do { return GPUPipeline(id: pipelines.insert(Pipeline(try device.makeRenderPipelineState(descriptor: d), wants))) } catch { throw .badShader(error.localizedDescription) }
+        return GPUPipeline(id: pipelines.insert(Pipeline(state, wants, p)))
     }
-    public func makeKernel(source: String, function name: String) throws(GPUError) -> GPUKernel {
-        let library = try library(source), f = try function(name, in: library), wants = Wants(Self.bindings(of: name, in: library))
+    private func describe(_ all: MTLRenderPipelineColorAttachmentDescriptorArray, _ p: GPUPipelineDescriptor) {
+        for (i, format) in p.targets.enumerated() {
+            guard let c = all[i] else { continue }
+            c.pixelFormat = format.metal
+            if p.blending == .replace || format == .r32UInt { continue }
+            c.isBlendingEnabled = true
+            let (from, to): (MTLBlendFactor, MTLBlendFactor) = switch p.blending { case .add: (.one, .one); case .multiply: (.destinationColor, .zero); default: (.one, .oneMinusSourceAlpha) }
+            c.sourceRGBBlendFactor = from; c.sourceAlphaBlendFactor = p.blending == .multiply ? .destinationAlpha : from
+            c.destinationRGBBlendFactor = to; c.destinationAlphaBlendFactor = to
+        }
+    }
+    public func makeKernel(source: String, function name: String, constants: [GPUConstant]) throws(GPUError) -> GPUKernel {
+        let library = try library(source), f = try function(name, in: library, constants), wants = Wants(Self.bindings(of: name, in: library))
         do { return GPUKernel(id: kernels.insert(Kernel(try device.makeComputePipelineState(function: f), wants))) } catch { throw .badShader(error.localizedDescription) }
     }
 
@@ -225,6 +309,7 @@ public final class MetalDevice: GPUDevice {
         if progress.hasFailed(ticket.value) { throw .failed }
         clean()
     }
+    public func waitUntilIdle() { pending.last?.commands.waitUntilCompleted(); clean() }
     public func finish(_ ticket: GPUTicket) async throws(GPUError) {
         await progress.wait(until: min(ticket.value, submitted))
         if progress.hasFailed(ticket.value) { throw .failed }
@@ -238,11 +323,25 @@ public final class MetalDevice: GPUDevice {
 }
 
 extension GPUPixelFormat {
-    var metal: MTLPixelFormat {
-        switch self { case .rgba8: .rgba8Unorm; case .bgra8: .bgra8Unorm; case .r8: .r8Unorm; case .r16: .r16Unorm; case .rg8: .rg8Unorm; case .r32Float: .r32Float; case .rgba16Float: .rgba16Float }
+    private static let all: [(GPUPixelFormat, MTLPixelFormat)] = [
+        (.rgba8, .rgba8Unorm), (.bgra8, .bgra8Unorm), (.r8, .r8Unorm), (.r16, .r16Unorm), (.rg8, .rg8Unorm), (.r32Float, .r32Float), (.rgba16Float, .rgba16Float),
+        (.rgba8sRGB, .rgba8Unorm_srgb), (.bgra8sRGB, .bgra8Unorm_srgb), (.rgb10a2, .rgb10a2Unorm), (.r16Float, .r16Float), (.rg16Float, .rg16Float), (.rgba32Float, .rgba32Float),
+        (.r32UInt, .r32Uint), (.depth32Float, .depth32Float), (.depth32FloatStencil8, .depth32Float_stencil8),
+    ]
+    var metal: MTLPixelFormat { Self.all.first { $0.0 == self }?.1 ?? .invalid }
+    init?(_ f: MTLPixelFormat) { guard let known = Self.all.first(where: { $0.1 == f }) else { return nil }; self = known.0 }
+}
+extension GPUCompare {
+    var metal: MTLCompareFunction {
+        switch self { case .never: .never; case .less: .less; case .equal: .equal; case .lessOrEqual: .lessEqual; case .greater: .greater; case .notEqual: .notEqual; case .greaterOrEqual: .greaterEqual; case .always: .always }
     }
-    init?(_ f: MTLPixelFormat) {
-        switch f { case .rgba8Unorm: self = .rgba8; case .bgra8Unorm: self = .bgra8; case .r8Unorm: self = .r8; case .r16Unorm: self = .r16; case .rg8Unorm: self = .rg8; case .r32Float: self = .r32Float; case .rgba16Float: self = .rgba16Float; default: return nil }
+}
+extension GPUStencil.Change {
+    var metal: MTLStencilOperation {
+        switch self {
+        case .keep: .keep; case .zero: .zero; case .replace: .replace; case .invert: .invert
+        case .increment: .incrementClamp; case .decrement: .decrementClamp; case .incrementWrapping: .incrementWrap; case .decrementWrapping: .decrementWrap
+        }
     }
 }
 #endif

@@ -42,6 +42,8 @@ public protocol GPUValue: Sendable {
     }
 
     @inlinable public mutating func append(_ value: some GPUValue) { value.append(to: &self) }
+    /// Adds something that the shader has to leave as it is. If it is declared without `const` there, the device throws an error.
+    @inlinable public mutating func append(reading value: some GPUValue) { value.append(to: &self); members.lendLast() }
 
     /// Adds a member of `size` bytes, which starts at a multiple of `alignment`.
     @inlinable mutating func append<T: ConvertibleToBytes & BitwiseCopyable>(_ value: T, _ kind: GPUShape.Kind, size: Int, alignment: Int, stride: Int = 0) {
@@ -72,6 +74,8 @@ public protocol GPUValue: Sendable {
     @usableFromInline var strict: UInt64 = 0xCBF2_9CE4_8422_2325, loose: UInt64 = 0xCBF2_9CE4_8422_2325
     /// Whether all of these sizes are known.
     @usableFromInline var isStrict = true
+    /// Which members are only lent for reading, and which ones a shader may write through. There is a bit for each of the first 64.
+    @usableFromInline var lent: UInt64 = 0, changed: UInt64 = 0, count: UInt64 = 0
 
     @inlinable public init() {}
     /// - Parameter stride: How far apart the values are that a pointer points to, or 0 if anything may be there.
@@ -79,8 +83,18 @@ public protocol GPUValue: Sendable {
         strict = (strict ^ UInt64(kind.rawValue) ^ UInt64(stride) &<< 8) &* 0x100_0000_01B3
         loose = (loose ^ UInt64(kind.rawValue)) &* 0x100_0000_01B3
         if kind == .pointer, stride == 0 { isStrict = false }
+        count &+= 1
     }
+    /// The last member is only lent for reading.
+    @inlinable public mutating func lendLast() { lent |= 1 << (count &- 1) }
+    /// The shader may write through the last member.
+    @inlinable public mutating func changeLast() { changed |= 1 << (count &- 1) }
+    /// Whether arguments with the shape `other` are what a shader has declared that has this shape.
     public func fits(_ other: GPUShape) -> Bool { isStrict && other.isStrict ? strict == other.strict : loose == other.loose }
+    /// Whether the shader would write to something that is only lent for reading.
+    public func changesWhatIsLent(_ other: GPUShape) -> Bool { changed & other.lent != 0 }
+    public static func == (a: Self, b: Self) -> Bool { a.strict == b.strict && a.loose == b.loose }
+    public func hash(into h: inout Hasher) { h.combine(strict) }
 }
 
 /// The argument that isn't there.

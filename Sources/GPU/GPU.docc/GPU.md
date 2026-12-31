@@ -17,6 +17,17 @@ try await gpu.finish(ticket)
 
 This module knows no particular GPU. Write functions for `some GPUDevice`, and pass a `MetalDevice` from the module `GPUMetal`.
 
+### Work that orders itself
+
+With ``GPUUniqueArray``, memory has one owner, and jobs say what they read and write. ``GPUDevice/perform(_:meanwhile:)`` runs them in the order that follows, and as many as possible at the same time.
+
+```swift
+try await gpu.perform { work throws(GPUError) in
+    try work.run(blur, count: n) { $0.reads(picture); $0.writes(&smooth) }
+    try work.run(sharpen, count: n) { $0.reads(picture); $0.reads(smooth); $0.writes(&result) }
+}
+```
+
 ## Topics
 
 ### Devices
@@ -30,16 +41,29 @@ This module knows no particular GPU. Write functions for `some GPUDevice`, and p
 - ``GPUPointer``
 - ``GPUArena``
 
+### Memory with an owner
+
+- ``GPUUniqueArray``
+- ``GPUUniqueTexture``
+- ``GPUWork``
+- ``GPUAccess``
+
 ### Pictures
 
 - ``GPUTexture``
+- ``GPUTextureDescriptor``
 - ``GPUPixelFormat``
+- ``GPUSamplerDescriptor``
+- ``GPUSampler``
+- ``GPUTargets``
 
 ### Shaders
 
 - ``GPUPipelineDescriptor``
 - ``GPUPipeline``
 - ``GPUKernel``
+- ``GPUConstant``
+- ``GPUBlending``
 
 ### Arguments
 
@@ -53,6 +77,9 @@ This module knows no particular GPU. Write functions for `some GPUDevice`, and p
 - ``GPUDrawing``
 - ``GPUJob``
 - ``GPUDraw``
+- ``GPUDepth``
+- ``GPUStencil``
+- ``GPUCompare``
 - ``GPUPass``
 - ``GPUCount``
 - ``GPUTicket``
