@@ -98,6 +98,9 @@ public protocol GPUCommands {
     /// Makes the smaller levels of a texture from its first one.
     mutating func makeLevels(of texture: GPUTexture) throws(GPUError)
 
+    /// Room for what is between two jobs. It is there until all that is taken down here is done, or for as long as somebody wants it, and then `giveBack` is for it.
+    func room(byteCount: Int, stays: Bool) throws(GPUError) -> GPUArray<UInt8>
+    var giveBack: (GPUArray<UInt8>) -> Void { get }
     /// The kernel of a shader that was just written down. One that was made of the same shader before is taken again.
     func kernel(of shader: Shader) throws(GPUError) -> GPUKernel
     /// Whether shaders are to tell of an index that there isn't.
@@ -115,6 +118,8 @@ public protocol GPUDrawing {
 
 extension GPUCommands {
     public func kernel(of shader: Shader) throws(GPUError) -> GPUKernel { throw .unavailable }
+    public func room(byteCount: Int, stays: Bool) throws(GPUError) -> GPUArray<UInt8> { throw .unavailable }
+    public var giveBack: (GPUArray<UInt8>) -> Void { { _ in } }
     public var tellsMistakes: Bool { false }
 
     @inlinable public mutating func run(_ job: borrowing GPUJob) throws(GPUError) { try run(job.kernel, count: job.count, job.arguments) }

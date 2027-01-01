@@ -14,7 +14,10 @@ public struct GPUPlan: ~Copyable {
         @usableFromInline let kernel: GPUKernel, count: GPUCount, arguments: GPUArguments, uses: GPUUses
         @inlinable init(kernel: GPUKernel, count: GPUCount, arguments: GPUArguments, uses: GPUUses) { self.kernel = kernel; self.count = count; self.arguments = arguments; self.uses = uses }
     }
+    /// Room that its jobs need between them, and how it is given back.
+    @usableFromInline var rooms: [GPUArray<UInt8>] = [], giveBack: (GPUArray<UInt8>) -> Void = { _ in }
     @inlinable init() {}
+    deinit { for r in rooms { giveBack(r) } }
     /// How many jobs there are.
     @inlinable public var count: Int { jobs.count }
 }
@@ -30,6 +33,14 @@ extension GPUWork {
         planned = before.take()
         if let wrong { throw wrong }
         return made ?? GPUPlan()
+    }
+    /// Room for what one job leaves for the next. Nobody has to give it back: it is there until the work is done, and if it is for a plan, for as long as the plan is.
+    public mutating func scratch<T>(of type: T.Type = T.self, count: Int) throws(GPUError) -> GPUArray<T> {
+        let (size, isTooLarge) = count.multipliedReportingOverflow(by: MemoryLayout<T>.stride)
+        guard count >= 0, !isTooLarge else { throw .outOfMemory }
+        let room = try commands.room(byteCount: size, stays: planned != nil)
+        if planned != nil { planned!.rooms.append(room); planned!.giveBack = commands.giveBack }
+        return room.bound(to: type)
     }
     /// Does all that is in a plan, after what it needs of what was before.
     @inlinable public mutating func run(_ plan: borrowing GPUPlan) throws(GPUError) {

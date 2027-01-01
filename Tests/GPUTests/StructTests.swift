@@ -125,7 +125,9 @@ import Testing
                 if plan == nil {
                     plan = try work.plan { work throws(GPUError) in
                         try work.run(count: n) { t in let to = t.shares(&twice); to[t.index] = to[t.index] + 1 }
-                        try work.run(count: 4) { t in let from = t.reads(twice), to = t.writes(&sums); to[t.own] = uint(from[t.index]) }
+                        let between = try work.scratch(of: Float.self, count: 4)
+                        try work.run(count: 4) { t in let from = t.reads(twice), to = t.writes(between); to[t.own] = from[t.index] }
+                        try work.run(count: 4) { t in let from = t.reads(between), to = t.writes(&sums); to[t.own] = uint(from[t.index]) }
                     }
                 }
                 try work.run(plan!)

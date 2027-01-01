@@ -60,6 +60,8 @@ public final class MetalDevice: GPUDevice {
     private static let mostWritten = 2048
     private struct DepthState: Hashable { var depth: GPUDepth, stencil: GPUStencil? }
     private var temporaries = Temporaries()
+    /// Large rooms of what is being taken down, for what is between two of its jobs.
+    private var scratch: [GPUArray<UInt8>] = []
 
     /// - Parameters:
     ///   - device: The one the system prefers, unless told otherwise.
@@ -171,6 +173,14 @@ public final class MetalDevice: GPUDevice {
         try makeRoom(n)
         let (place, id) = temporaries.take(n)
         return GPUArray(id: id, byteOffset: place.offset, pointer: GPUPointer(rawValue: place.address), count: n)
+    }
+    /// Room for what is between two jobs of what is being taken down.
+    func room(byteCount n: Int) throws(GPUError) -> GPUArray<UInt8> {
+        // What is small is among the temporary memory, which is never given back to the system.
+        if n <= 1 << 18 { return try temporary(byteCount: n) }
+        let a = try makeArray(of: UInt8.self, count: n)
+        scratch.append(a)
+        return a
     }
     /// Room for arguments, at a multiple of what they need.
     func page(_ size: Int) throws(GPUError) -> Place { try makeRoom(size); return temporaries.take(size).place }
@@ -430,7 +440,12 @@ public final class MetalDevice: GPUDevice {
         for t in after where t.queue != queue { signals.append(try self.lane(t.queue).signal(at: t.value)) }
         let sheet = try lane.begin(after: signals, self), outer = recording
         recording = queue
-        defer { recording = outer }
+        let first = scratch.count
+        defer {
+            recording = outer
+            for a in scratch[first...] { release(a) }
+            scratch.removeSubrange(first...)
+        }
         var commands = MetalCommands(device: self, sheet: sheet)
         // What was begun must be ended.
         do { try record(&commands) } catch { lane.finish(sheet, isGood: false, signals: false); throw error }

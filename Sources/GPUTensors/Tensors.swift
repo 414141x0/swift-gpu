@@ -115,6 +115,14 @@ extension GPUAccess {
     public mutating func reads<T: HostNumber, let rank: Int>(_ t: GPUTensor<T, rank>) { use(t, of: t.array, writes: false) }
     public mutating func writes<T: HostNumber, let rank: Int>(_ t: GPUTensor<T, rank>) { use(t, of: t.array, writes: true) }
 }
+extension GPUWork {
+    /// Room for what one job leaves for the next, as a tensor: see ``GPU/GPUWork/scratch(of:count:)``.
+    public mutating func scratch<T: HostNumber, let rank: Int>(of type: T.Type = T.self, _ shape: InlineArray<rank, Int>) throws(GPUError) -> GPUTensor<T, rank> {
+        var n = 1
+        for i in 0..<rank { let (m, isTooLarge) = n.multipliedReportingOverflow(by: shape[i]); if isTooLarge || shape[i] < 0 { throw .outOfMemory }; n = m }
+        return GPUTensor(try scratch(of: type, count: n), shape: shape)
+    }
+}
 extension GPUThread {
     public mutating func reads<T: HostNumber, let rank: Int, D: GPUDevice>(_ t: borrowing GPUUniqueTensor<T, rank, D>) -> Tensor<T, rank> { reads(t.tensor) }
     /// What each thread writes at its own place, if there is one for each number: see ``GPUTensor/times``.
