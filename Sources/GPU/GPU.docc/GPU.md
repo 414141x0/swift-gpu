@@ -33,6 +33,14 @@ try await gpu.perform { work throws(GPUError) in
 }
 ```
 
+### Three ways to a job
+
+Written where it is needed, with ``GPUWork/run(count:group:precise:named:_:)``. As a struct with ``Kernel(group:precise:)``, if it is used in several places. Or as a part of a ``GPUPlan``, which does many jobs again and again without thinking of them anew.
+
+### Other modules
+
+`GPURays` has shapes and scenes for rays, `GPUTensors` has memory with several indices, and `GPULists` has draws and jobs that shaders write. A device says what it can do by the protocols that it conforms to: ``GPUTileDevice``, and those of these modules.
+
 ## Topics
 
 ### Devices
@@ -54,6 +62,8 @@ try await gpu.perform { work throws(GPUError) in
 - ``GPUWork``
 - ``GPUAccess``
 - ``GPUOwnedJob``
+- ``GPUThread``
+- ``GPUPlan``
 
 ### Pictures
 
@@ -64,6 +74,13 @@ try await gpu.perform { work throws(GPUError) in
 - ``GPUSampler``
 - ``GPUTargets``
 
+### On the chip
+
+- ``GPUTile``
+- ``GPUTileKernel``
+- ``GPUTileDevice``
+- ``GPUTileDrawing``
+
 ### Shaders
 
 - ``Kernel(group:precise:)``
@@ -71,6 +88,8 @@ try await gpu.perform { work throws(GPUError) in
 - ``GPUPipelineDescriptor``
 - ``GPUPipeline``
 - ``GPUKernel``
+- ``GPUKernelDescriptor``
+- ``GPUFunctions``
 - ``GPUBlending``
 
 ### Arguments

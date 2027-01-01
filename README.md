@@ -21,8 +21,15 @@ let results = try gpu.values(of: to)
 
 What can be written in shaders, and how it gets to the GPU without any other language, is in [swift-shaders](https://github.com/414141x0/swift-shaders).
 
-- **`GPU`** has the types and the `GPUDevice` protocol. It is strictly memory-safe, and works in Embedded Swift.
-- **`GPUMetal`** has `MetalDevice`, which does the work with Metal 4, or with Metal as it was before where there is no other.
+| Module | |
+| --- | --- |
+| `GPU` | the types and the `GPUDevice` protocol |
+| `GPUMetal` | `MetalDevice`, which does the work with Metal 4, or with Metal as it was before where there is no other |
+| `GPURays` | shapes and scenes that rays ask |
+| `GPUTensors` | memory with several indices |
+| `GPULists` | draws and jobs that shaders write |
+
+All but `GPUMetal` work in Embedded Swift, and none of them is unsafe. Products of matrices and what else nets are made of are in [swift-tensors](https://github.com/414141x0/swift-tensors).
 
 ## What it takes care of
 
@@ -45,6 +52,31 @@ try gpu.submit { c throws(GPUError) in
 ```
 
 - **Waiting**: `submit` returns at once with a ticket. `await gpu.finish(ticket)` suspends the task, `gpu.wait(for: ticket)` blocks the thread.
+
+## Jobs where you need them
+
+A job that is used in one place can be written there. What the program has is on the right, and what the threads see of it on the left:
+
+```swift
+try await gpu.perform { work throws(GPUError) in
+    try work.run(count: n) { t in
+        let x = t.reads(picture), y = t.writes(&bright)
+        y[t.own] = x[t.index] * 2
+    }
+}
+```
+
+The body runs once, in the program, and says what each thread does. That takes some microseconds each time: 6 for a short one, 18 for one with a hundred steps. The kernel is only made if there was none for the same steps before. A number of Swift that the body uses is a part of the shader, so another number makes another kernel. What changes often goes through `t.value(x)`.
+
+So there are three ways to a job. Start with the first:
+
+| | |
+| --- | --- |
+| `work.run(count:) { t in … }` | used in one place |
+| `@Kernel struct` | used in several places, or needs a name |
+| `work.plan { work in … }` | many jobs that are done again and again: each is thought of once, and `work.run(plan)` only hands it on |
+
+`work.scratch(of: Float.self, count: n)` is room for what one job leaves for the next. Nobody has to give it back.
 
 ## Work that orders itself
 
@@ -122,7 +154,51 @@ Arrays can be found in the same way. `array.stored` says where one is and how lo
 
 Jobs and draws are values, so any code can make them without a GPU at hand. How many there are can also be read from memory that a shader has written (`.found(array)`).
 
-## Running totals, finding, matrices
+## Rays
+
+```swift
+import GPURays
+import ShaderRays
+
+let shape = try await gpu.rayShape(of: .triangles(GPUPlaces(corners), indices: .large(numbers)))
+let scene = try gpu.rayScene(of: [RayInstance(shape, label: 1), RayInstance(shape, at: RayPlace(at: [2, 0, 1], scale: 2), label: 7)])
+
+try await gpu.perform { work throws(GPUError) in
+    try work.run(count: 1024) { t in
+        let scene = t.reads(scene), far = t.writes(&far)
+        let hit = scene.nearest(Ray(from: float3(float(t.index), 0, 10), along: float3(0, 0, -1)))
+        far[t.own] = select(hit.isHit, hit.distance, -1)
+    }
+}
+```
+
+Triangles, boxes and curves, things that move while a picture is taken, and scenes of scenes. A shader can write the instances, and how many there are. `refit` is for shapes that only change a little. `rayShape` makes the result as small as it gets, which `makeRayShape` leaves to you.
+
+## On the chip
+
+Apple's GPUs draw a picture tile by tile. What pixels keep there never goes to memory, and a kernel can work on it in the middle of a pass:
+
+```swift
+let fill = Shader.fragment("fill", of: Place.self) { f, v in Targets(float4(0, 0, 0, 1)).keeping(Surface(color: …, height: v.at.x)) }
+let light = Shader.kernel("light") { t in
+    let surface = TileMemory<Surface>()[t.pixel], strength = t.value(float.self)
+    TileColor<float4>()[t.pixel] = float4(surface.color) * strength
+}
+
+targets.tile = try gpu.makeTile(for: [fills], [lights])
+try c.draw(into: targets) { d throws(GPUError) in
+    for thing in things { try d.draw(thing) }
+    try d.run(lights, GPUArguments(Float(3)))        // sees what all of them have kept
+}
+```
+
+## What the GPU decides
+
+- **What is drawn.** A kernel writes draws into a list (`gpu.makeList(of: Draws.self, count: n)`), and `d.draw(list)` does them. The program never hears of it. The same goes for jobs, with `Dispatches`.
+- **How many.** The count of a job or a draw can be a number in memory: `.found(array)`.
+- **Which function.** `gpu.makeFunctions([wood, stone, glass], for: kernel)` is a table, and the shader calls `materials[n](surface)`. What they are given and what they return is in the type of the table.
+
+## Running totals and finding
 
 ```swift
 let sums = try GPUScanPipeline(device: gpu, monoid: GPUMonoid<uint>.sum)       // or any other way to make one of two: { max($0, $1) }
@@ -130,9 +206,6 @@ try sums.scan(input: lengths, output: starts, count: n)
 
 let find = try GPUCompactPipeline(device: gpu)
 let visible = try find.compactIndices(flags: isVisible, count: n)        // the places of all that aren't 0, in order
-
-let multiplier = try GPUMatrixMultiplier(device: gpu)
-let ticket = try multiplier.submitMultiply(a: a, b: b, c: c, rows: 2048, inner: 2048, columns: 2048)
 ```
 
 Each can also take down its jobs in a submission of yours (`recordScan(into:…)`), so that the next job works with the result without a trip back. On an M4 Pro, with the trip:
@@ -142,10 +215,14 @@ Each can also take down its jobs in a submission of yours (`recordScan(into:…)
 | Totals of a million numbers | 0.19 ms | 0.27 ms |
 | Totals of three million | 0.28 ms | 0.77 ms |
 | Finding in a million | 0.21 ms | 1.4 ms |
-| 512 × 512 times the same | 0.25 ms | 0.38 ms |
-| 2048 × 2048 times the same | 5.5 ms | 24 ms |
 
-The core multiplies with its matrix unit, see [swift-simd](https://github.com/414141x0/swift-simd).
+## Looking for mistakes
+
+`MetalDevice(reportsMistakes: true)` throws an error for an index that is too large. And with `MetalDevice(notes: { line, shader in print(shader, line) })`, shaders can write lines:
+
+```swift
+If(x > 2) { note("\(x) at \(t.index)") }          // job 2.500000 at 2
+```
 
 ## When it is worth it
 
@@ -163,16 +240,18 @@ So use it for what ends up on the screen anyway, and for a lot of work on many m
 
 Metal 4 is used wherever it is there (`isMetal4`). It takes down jobs that run at the same time a little faster than Metal did before, and jobs that wait for each other a little slower, because each wait is a call of its own. `MetalDevice(metal4: false)` is the other way.
 
-In simulators there is no Metal 4, and shaders can't find textures by themselves: they are bound by the order in which they are among the arguments, samplers have to be made in the shader, and textures can't be picked from an array in memory. Another GPU is a class that implements `GPUDevice`, and makes its own code of a shader's `program`.
+Networks that are Core ML packages run on the same GPU, but not through this package. Pictures with a rate that differs from place to place, and textures of which only parts are in memory, can't be made here yet, though shaders can read the latter.
+
+In simulators there is no Metal 4 and there are no rays, and shaders can't find textures by themselves: they are bound by the order in which they are among the arguments, samplers have to be made in the shader, and textures can't be picked from an array in memory. Another GPU is a class that implements `GPUDevice`, and makes its own code of a shader's `program`.
 
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.7.0"))
-.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.1.0"))
+.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.0"))
+.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.0"))
 ```
 
-and `.product(name: "GPU", package: "swift-gpu")`, `"GPUMetal"`, and `"Shaders"` and `"ShaderDialect"` from swift-shaders to the target. Needs Swift 6.4 and macOS, iOS, tvOS or visionOS 27. `Tools/audit.sh` compiles the module `GPU` as Embedded Swift, and makes sure that what must not compile doesn't.
+and `.product(name: "GPU", package: "swift-gpu")`, `"GPUMetal"`, and `"Shaders"` and `"ShaderDialect"` from swift-shaders to the target. Needs Swift 6.4 and macOS, iOS, tvOS or visionOS 27. `Tools/audit.sh` compiles all but `GPUMetal` as Embedded Swift, and makes sure that what must not compile doesn't.
 
 ## Licence
 
