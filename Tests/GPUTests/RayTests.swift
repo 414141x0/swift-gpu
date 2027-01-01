@@ -20,7 +20,7 @@ import Testing
     }
 }
 /// A shader that puts the instances of a scene where they belong.
-@Kernel struct Place {
+@Kernel struct Settle {
     let all: Shares<RayInstance>, shape: Reads<UInt64>, step: float
     func body(_ t: KernelInputs) {
         let one = all[t.index]
@@ -77,7 +77,7 @@ import Testing
         #expect(throws: GPUError.badHandle) { try gpu.byteCount(of: shape) }
     }
     @Test("A shader writes the scene, and the GPU knows how many there are") func written() async throws {
-        let gpu = try MetalDevice(), look = try gpu.makeKernel(Look.self), place = try gpu.makeKernel(Place.self)
+        let gpu = try MetalDevice(), look = try gpu.makeKernel(Look.self), place = try gpu.makeKernel(Settle.self)
         let shape = try await gpu.rayShape(of: .triangles(GPUPlaces(gpu.makeArray(Self.square)), indices: .large(gpu.makeArray([0, 1, 2, 2, 1, 3]))))
         let all = try gpu.makeArray(of: RayInstance.self, count: 4), scene = try gpu.makeRayScene(of: .still(all)), count = try gpu.makeArray([3] as [UInt32])
         let labels = try gpu.makeArray(of: UInt32.self, count: 4), distances = try gpu.makeArray(of: Float.self, count: 4), address = try gpu.makeArray([shape.address])

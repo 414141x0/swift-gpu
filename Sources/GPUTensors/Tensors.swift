@@ -93,6 +93,7 @@ extension GPUDevice {
         try write(values, to: t.array)
         return t
     }
+    public func makeTensor<T: HostNumber & ConvertibleToBytes, let rank: Int>(_ values: [T], _ shape: InlineArray<rank, Int>) throws(GPUError) -> GPUTensor<T, rank> { try makeTensor(values.span, shape) }
     public func release<T: HostNumber, let rank: Int>(_ t: GPUTensor<T, rank>) { release(t.array) }
 }
 

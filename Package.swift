@@ -23,6 +23,6 @@ let package = Package(
         // The header says how large everything is, so that Swift needs no pointers.
         .systemLibrary(name: "CMetalBytes"),
         .target(name: "GPUMetal", dependencies: ["GPU", "GPURays", "GPULists", "CMetalBytes", .product(name: "AIR", package: "swift-shaders"), .product(name: "ShaderRays", package: "swift-shaders"), .product(name: "ShaderCommands", package: "swift-shaders"), .product(name: "Sync", package: "swift-sync")], swiftSettings: settings + [.enableExperimentalFeature("SafeInteropWrappers")]),
-        .testTarget(name: "GPUTests", dependencies: ["GPU", "GPURays", "GPUTensors", "GPULists", "GPUMetal", .product(name: "Shaders", package: "swift-shaders"), .product(name: "ShaderDialect", package: "swift-shaders")], swiftSettings: settings),
+        .testTarget(name: "GPUTests", dependencies: ["GPU", "GPURays", "GPUTensors", "GPULists", "GPUMetal", .product(name: "Sync", package: "swift-sync"), .product(name: "Shaders", package: "swift-shaders"), .product(name: "ShaderDialect", package: "swift-shaders")], swiftSettings: settings),
     ]
 )

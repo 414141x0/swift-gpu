@@ -376,7 +376,7 @@ public final class MetalDevice: GPUDevice {
     /// What shaders find instead of an array without values, and where the arguments of a command are.
     private func arguments(_ a: borrowing GPUArguments, for p: Program) throws(GPUError) -> GPUArray<UInt8> {
         try p.signature.check(a)
-        let all = try makeArray(of: UInt8.self, count: max(p.signature.byteCount, a.byteCount, 8) + 7 & ~7)
+        let all = try makeArray(of: UInt8.self, count: (max(p.signature.byteCount, a.byteCount, 8) + 15) & ~15)
         try write(a.bytes, to: all)
         var empty = a.emptyWords
         while empty != 0 {
@@ -453,7 +453,7 @@ extension MetalDevice: GPUTileDevice {
         for (i, f) in targets.enumerated() { d.colorAttachments[i].pixelFormat = f.metal }
         let made: Pipeline
         do { made = Pipeline(try device.makeRenderPipelineState(tileDescriptor: d, options: []).0, program, nil) } catch { throw .badShader("\(program.names): \(error.localizedDescription)") }
-        made.isForTiles = true
+        made.isForTiles = true; made.tileThreads = shader.program.group
         return GPUTileKernel(id: tileKernels.insert(made))
         #endif
     }
@@ -467,10 +467,11 @@ extension MetalDevice: GPUTileDevice {
             #endif
             for (i, n) in p.program.rooms.enumerated() { while tile.rooms.count <= i { tile.rooms.append(0) }; tile.rooms[i] = max(tile.rooms[i], n) }
         }
-        // Tiles have 32 KB, and are 32 x 32, 32 x 16 or 16 x 16 pixels large.
-        let left = device.maxThreadgroupMemoryLength - tile.rooms.reduce(0, +)
-        if tile.bytesPerPixel * 1024 > left { tile.height = 16 }
-        if tile.bytesPerPixel * 512 > left { tile.width = 16 }
+        // Tiles have 32 KB, and are 32 x 32, 32 x 16 or 16 x 16 pixels large, with a thread for each.
+        let left = device.maxThreadgroupMemoryLength - tile.rooms.reduce(0, +), threads = all.map { $0.tileThreads }.filter { $0 > 0 }
+        guard threads.allSatisfy({ $0 == threads[0] && [256, 512, 1024].contains($0) }) else { throw .badShader("Kernels for tiles run with 256, 512 or 1024 threads, and all of a pass with as many.") }
+        if tile.bytesPerPixel * 1024 > left || threads.first ?? 1024 < 1024 { tile.height = 16 }
+        if tile.bytesPerPixel * 512 > left || threads.first ?? 1024 < 512 { tile.width = 16 }
         guard tile.bytesPerPixel * 256 <= left else { throw .badShader("\(all.map { $0.program.names }.joined(separator: ", ")): a pixel keeps \(tile.bytesPerPixel) bytes, which is more than a tile has room for.") }
         return tile
     }

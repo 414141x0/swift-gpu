@@ -178,8 +178,8 @@ final class Pipeline {
     let state: any MTLRenderPipelineState, program: Program
     /// How many threads groups have, if it makes meshes.
     let mesh: (threads: MTLSize, object: MTLSize)?
-    /// Whether it is a kernel that runs for each tile.
-    var isForTiles = false
+    /// Whether it is a kernel that runs for each tile, and how many threads the shader counts on, if it does.
+    var isForTiles = false, tileThreads = 0
     init(_ state: any MTLRenderPipelineState, _ program: Program, _ mesh: (Shader, object: Shader?)?) {
         self.state = state; self.program = program
         self.mesh = mesh.map { (MTLSize(width: max($0.0.program.group, 1), height: 1, depth: 1), MTLSize(width: max($0.object?.program.group ?? 1, 1), height: 1, depth: 1)) }
