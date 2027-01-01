@@ -76,6 +76,20 @@ import Testing
         gpu.release(scene); gpu.release(shape)
         #expect(throws: GPUError.badHandle) { try gpu.byteCount(of: shape) }
     }
+    @Test("A job that is written down where it is needed asks a scene that has an owner") func asked() async throws {
+        let gpu = try MetalDevice(), corners = try gpu.makeArray(Self.square), numbers = try gpu.makeArray([0, 1, 2, 2, 1, 3] as [UInt16])
+        let shape = GPUUniqueRayTarget(try await gpu.rayShape(of: .triangles(GPUPlaces(corners), indices: .small(numbers))), of: gpu)
+        let scene = GPUUniqueRayTarget(try gpu.rayScene(of: [RayInstance(shape.target), RayInstance(shape.target, at: RayPlace(at: [2, 0, 1]))]), of: gpu)
+        var far = try GPUUniqueArray<Float, _>(count: 4, on: gpu)
+        try await gpu.perform { work throws(GPUError) in
+            try work.run(count: 4) { t in
+                let scene = t.reads(scene), far = t.writes(&far)
+                let hit = scene.nearest(Ray(from: float3(float(t.index) + 0.5, 0.5, 10), along: float3(0, 0, -1)))
+                far[t.own] = select(hit.isHit, hit.distance, -1)
+            }
+        }
+        #expect(try far.values() == [10, -1, 9, -1])
+    }
     @Test("A shader writes the scene, and the GPU knows how many there are") func written() async throws {
         let gpu = try MetalDevice(), look = try gpu.makeKernel(Look.self), place = try gpu.makeKernel(Settle.self)
         let shape = try await gpu.rayShape(of: .triangles(GPUPlaces(gpu.makeArray(Self.square)), indices: .large(gpu.makeArray([0, 1, 2, 2, 1, 3]))))

@@ -194,3 +194,8 @@ public struct GPUUniqueRayTarget<Level: RayLevel, Device: GPURayDevice>: ~Copyab
     public init(_ target: GPURayTarget<Level>, of device: Device) { self.target = target; self.device = device }
     deinit { device.release(target) }
 }
+extension GPUThread {
+    /// What rays are asked about: `t.reads(scene).nearest(ray)`. It has to be built before, in an earlier submission.
+    public mutating func reads<Level: RayLevel, D: GPURayDevice>(_ target: borrowing GPUUniqueRayTarget<Level, D>) -> RayTarget<Level> { reads(target.target) }
+    public mutating func reads<Level: RayLevel>(_ target: GPURayTarget<Level>) -> RayTarget<Level> { value(target) }
+}
