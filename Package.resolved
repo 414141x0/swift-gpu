@@ -1,6 +1,15 @@
 {
-  "originHash" : "df91274d036505bcaeec0a4f6700550180946e2cdfaccc34b324e204866e990d",
+  "originHash" : "c2e4ec2b532a1c798d6038fce78f5ee73871d3e8aefe354a4432d8005ceafc5d",
   "pins" : [
+    {
+      "identity" : "swift-shaders",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/414141x0/swift-shaders.git",
+      "state" : {
+        "revision" : "b28f39fb98651f1fcaf6d6d5aa8f2b796a596dae",
+        "version" : "0.2.0"
+      }
+    },
     {
       "identity" : "swift-sync",
       "kind" : "remoteSourceControl",

@@ -14,7 +14,7 @@ let package = Package(
         .library(name: "GPULists", targets: ["GPULists"]),
         .library(name: "GPUMetal", targets: ["GPUMetal"]),
     ],
-    dependencies: [.package(path: "../swift-shaders"), .package(url: "https://github.com/414141x0/swift-sync", from: "0.2.1")],
+    dependencies: [.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.0")), .package(url: "https://github.com/414141x0/swift-sync", from: "0.2.1")],
     targets: [
         .target(name: "GPU", dependencies: [.product(name: "Shaders", package: "swift-shaders"), .product(name: "ShaderIR", package: "swift-shaders"), .product(name: "ShaderDialect", package: "swift-shaders")], swiftSettings: settings),
         .target(name: "GPURays", dependencies: ["GPU", .product(name: "ShaderRays", package: "swift-shaders")], swiftSettings: settings),
