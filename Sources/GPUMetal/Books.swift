@@ -26,6 +26,11 @@ struct Table<Element> {
         free.append(i)
         return e
     }
+    mutating func update(_ id: UInt32, _ change: (inout Element) -> Void) {
+        let i = Int(id & 0xFFFFF)
+        guard i < slots.count, slots[i].turn == id >> 20, var e = slots[i].element else { return }
+        change(&e); slots[i].element = e
+    }
     func find(_ id: UInt32) throws(GPUError) -> Element {
         let i = Int(id & 0xFFFFF)
         guard i < slots.count, slots[i].turn == id >> 20, let e = slots[i].element else { throw .badHandle }
@@ -88,7 +93,7 @@ struct Temporaries {
     #if targetEnvironment(simulator)
     static let alignment = 256
     #else
-    static let alignment = 16
+    static let alignment = 32
     #endif
 
     func fits(_ size: Int) -> Bool { if let current { used + size <= current.size } else { false } }
@@ -150,6 +155,10 @@ struct Pen {
 /// The shaders of a pipeline or a kernel, as far as both are the same.
 struct Program {
     let signature: GPUSignature
+    /// How much each room of a tile has that they share.
+    let rooms: [Int]
+    /// Functions that they may call by number, by their names.
+    var functions: [String: any MTLFunction] = [:]
     /// Where they tell of an index that there isn't, if they do.
     let report: Place?, names: String
 
@@ -169,6 +178,8 @@ final class Pipeline {
     let state: any MTLRenderPipelineState, program: Program
     /// How many threads groups have, if it makes meshes.
     let mesh: (threads: MTLSize, object: MTLSize)?
+    /// Whether it is a kernel that runs for each tile.
+    var isForTiles = false
     init(_ state: any MTLRenderPipelineState, _ program: Program, _ mesh: (Shader, object: Shader?)?) {
         self.state = state; self.program = program
         self.mesh = mesh.map { (MTLSize(width: max($0.0.program.group, 1), height: 1, depth: 1), MTLSize(width: max($0.object?.program.group ?? 1, 1), height: 1, depth: 1)) }

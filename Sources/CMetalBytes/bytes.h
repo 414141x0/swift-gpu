@@ -66,9 +66,8 @@ static inline void *_Nonnull __sized_by(n) metal_contents(const void *_Nonnull _
     if (offset < 0 || n < 0 || n > size || offset > size - n) __builtin_trap();
     return (char *)of.contents + offset;
 }
-/// The number by which shaders know a texture.
-static inline uint64_t metal_address(id<MTLTexture> _Nonnull t) { return t.gpuResourceID._impl; }
-static inline uint64_t metal_sampler_address(id<MTLSamplerState> _Nonnull s) { return s.gpuResourceID._impl; }
+/// The number by which shaders know a texture, a sampler or whatever else there is.
+static inline uint64_t metal_number(MTLResourceID n) { return n._impl; }
 
 /// Shaders that were compiled already. If Metal doesn't take them, `failed` is told why.
 static inline id<MTLLibrary> _Nullable metal_library(id<MTLDevice> _Nonnull device, const void *_Nonnull __sized_by(n) bytes __noescape, long n, void (^_Nonnull __attribute__((noescape)) failed)(NSString *_Nonnull)) {
@@ -85,6 +84,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state;
 - (void)dispatchThreads:(MTLSize)count threadsPerThreadgroup:(MTLSize)group NS_SWIFT_NAME(dispatchThreads(_:threadsPerThreadgroup:));
 - (void)dispatchThreadgroups:(MTLSize)count threadsPerThreadgroup:(MTLSize)group NS_SWIFT_NAME(dispatchThreadgroups(_:threadsPerThreadgroup:));
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)list withRange:(NSRange)range NS_SWIFT_NAME(executeCommands(in:_:));
 @end
 @protocol MetalCopies <NSObject>
 - (void)copyFromBuffer:(id<MTLBuffer>)from sourceOffset:(NSInteger)start toBuffer:(id<MTLBuffer>)to destinationOffset:(NSInteger)place size:(NSInteger)size
@@ -108,6 +108,9 @@ NS_ASSUME_NONNULL_BEGIN
     NS_SWIFT_NAME(drawPrimitives(type:vertexStart:vertexCount:instanceCount:));
 - (void)drawMeshThreadgroups:(MTLSize)count threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh
     NS_SWIFT_NAME(drawMeshThreadgroups(_:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:));
+- (void)dispatchThreadsPerTile:(MTLSize)count NS_SWIFT_NAME(dispatchThreadsPerTile(_:));
+- (void)setThreadgroupMemoryLength:(NSInteger)length offset:(NSInteger)offset atIndex:(NSInteger)index NS_SWIFT_NAME(setThreadgroupMemoryLength(_:offset:index:));
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)list withRange:(NSRange)range NS_SWIFT_NAME(executeCommands(in:_:));
 - (void)endEncoding;
 @end
 static inline id<MetalJobs> metal_jobs(id<MTLComputeCommandEncoder> e) { return (id<MetalJobs>)e; }

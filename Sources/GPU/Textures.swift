@@ -128,6 +128,8 @@ public struct GPUTargets: Sendable {
     /// How far away everything is at first. `nil` keeps what is there.
     public var clearDepth: Float? = 1
     public var clearStencil: UInt8? = 0
+    /// What the pass keeps for each pixel while it draws. Without one, there are only the colours.
+    public var tile: GPUTile?
 
     public init(colors: [Color] = [], depth: GPUTexture? = nil) { self.colors = colors; self.depth = depth }
     public init(_ texture: GPUTexture, clearColor: SIMD4<Float>? = nil, resolve: GPUTexture? = nil, depth: GPUTexture? = nil) {

@@ -1,6 +1,8 @@
 // GPU/Ownership.swift
 // Memory with one owner, and work whose order follows from what it reads and writes.
 
+public import Shaders
+
 /// An array on the GPU that is given back when nobody has it any more.
 ///
 /// There is always one owner, and only who may change it can have the GPU write to it: anything else doesn't compile. Whoever asks for its values while the GPU
@@ -35,6 +37,11 @@ extension GPUUniqueArray where Element: ConvertibleFromBytes & ConvertibleToByte
     public borrowing func values() throws(GPUError) -> [Element] { try withSpan { s in s.indices.map { s[$0] } } }
 }
 
+extension GPUUniqueArray where Element: Storable {
+    @_disfavoredOverload @inlinable public init(_ values: Span<Element>, on device: Device) throws(GPUError) { self.init(try device.makeArray(values), of: device) }
+    @_disfavoredOverload public borrowing func values() throws(GPUError) -> [Element] { device.waitUntilIdle(); return try device.values(of: array) }
+}
+
 /// A texture that is given back when nobody has it any more. See ``GPUUniqueArray``.
 public struct GPUUniqueTexture<Device: GPUDevice>: ~Copyable {
     @usableFromInline let device: Device
@@ -66,6 +73,8 @@ public struct GPUAccess: ~Copyable {
     @inlinable public mutating func writes<T>(_ a: GPUArray<T>) { arguments.append(a); uses.add(GPUUses.One(a, writes: true)) }
     @inlinable public mutating func reads(_ t: GPUTexture) { arguments.append(reading: t); uses.add(GPUUses.One(t, writes: false)) }
     @inlinable public mutating func writes(_ t: GPUTexture) { arguments.append(t); uses.add(GPUUses.One(t, writes: true)) }
+    /// Something that has more to it than the array in which it is.
+    @inlinable public mutating func use<T>(_ value: some GPUValue, of a: GPUArray<T>, writes: Bool) { if writes { arguments.append(value) } else { arguments.append(reading: value) }; uses.add(GPUUses.One(a, writes: writes)) }
 }
 extension GPUDrawing {
     /// Draws with arguments that say what they are for. What a pass draws only waits for what was there before the pass.
@@ -142,6 +151,8 @@ public struct GPUWork<Commands: GPUCommands>: ~Copyable {
     @inlinable public mutating func run(_ kernel: GPUKernel, width: Int, height: Int, _ arguments: (inout GPUAccess) -> Void) throws(GPUError) {
         try run(kernel, count: .exactly(SIMD3(width, height, 1)), arguments)
     }
+    /// Something that waits for everything before it, and that everything after it waits for.
+    @inlinable public mutating func alone(_ body: (inout Commands) throws(GPUError) -> Void) throws(GPUError) { try commands.barrier(); try body(&commands); try commands.barrier(); uses = GPUUses() }
     /// Draws into a texture, after all that was taken down before.
     @inlinable public mutating func draw<D: GPUDevice>(into target: inout GPUUniqueTexture<D>, clearColor: SIMD4<Float>? = nil, _ body: (inout Commands.Drawing) throws(GPUError) -> Void) throws(GPUError) {
         try draw(into: GPUTargets(target.texture, clearColor: clearColor), body)

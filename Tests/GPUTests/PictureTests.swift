@@ -122,8 +122,8 @@ struct PictureTests {
     func levels(_ metal4: Bool) throws {
         let gpu = try MetalDevice(metal4: metal4)
         let look = Shader.kernel("look") { p in
-            let first = p.textureLayers(of: Float.self), second = p.textureLayers(of: Float.self), smooth = p.sampler(), out = p.writes(float4.self)
-            let a = first.sample(float2(0.5), layer: p.index & 1, smooth, level: 1), b = second.sample(float2(0.5), layer: p.index & 1, smooth, level: 1)
+            let first = p.next(Layers<Texture<Float>>.self), second = p.next(Layers<Texture<Float>>.self), smooth = p.sampler(), out = p.writes(float4.self)
+            let a = first[p.index & 1].sample(float2(0.5), smooth, level: 1), b = second[p.index & 1].sample(float2(0.5), smooth, level: 1)
             out[p.own] = select(p.index < 2, a, b)
         }
         var d = GPUTextureDescriptor(width: 4, height: 4, format: .rgba8)

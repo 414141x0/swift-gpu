@@ -66,8 +66,11 @@ public protocol GPUValue: Sendable {
     @inlinable mutating func append<T: HostValue>(value x: T) {
         let type = T.shaderType, size = type.byteCount, bits = x.shaderBits
         switch type.scalar.byteCount {
+        case 8:
+            if size == 8 { put(bits.x, size: 8, alignment: 8) } else if size == 16 { put(bits.lowHalf, size: 16, alignment: 16) } else { put(bits, size: 32, alignment: 32) }
         case 4:
-            if size == 4 { put(bits.x, size: 4, alignment: 4) } else if size == 8 { put(bits.lowHalf, size: 8, alignment: 8) } else { put(bits, size: 16, alignment: 16) }
+            let b = SIMD4<UInt32>(truncatingIfNeeded: bits)
+            if size == 4 { put(b.x, size: 4, alignment: 4) } else if size == 8 { put(b.lowHalf, size: 8, alignment: 8) } else { put(b, size: 16, alignment: 16) }
         case 2:
             let b = SIMD4<UInt16>(truncatingIfNeeded: bits)
             if size == 2 { put(b.x, size: 2, alignment: 2) } else if size == 4 { put(b.lowHalf, size: 4, alignment: 4) } else { put(b, size: 8, alignment: 8) }
@@ -84,6 +87,8 @@ public protocol GPUValue: Sendable {
         members.append(GPUShape.array, stride: MemoryLayout<T>.stride)
         members.append(UInt32.shaderType.key)
     }
+    /// Adds something that the program only knows by a number: a sampler, what rays can hit, functions.
+    @inlinable public mutating func append(handle: UInt64, of type: ValueType) { put(handle, size: 8, alignment: 8); members.append(type.key) }
     @inlinable mutating func append(texture t: GPUTexture) {
         put(t.address, size: 8, alignment: 8)
         members.append(GPUShape.texture)
@@ -103,7 +108,6 @@ public protocol GPUValue: Sendable {
 
     @usableFromInline static var array: UInt32 { 1 << 30 }
     @usableFromInline static var texture: UInt32 { 2 << 30 }
-    @usableFromInline static var sampler: UInt32 { 3 << 30 }
     /// - Parameter stride: How far one value is from the next in an array.
     @inlinable mutating func append(_ key: UInt32, stride: Int = 0) { hash = (hash ^ UInt64(key) ^ UInt64(stride) &<< 32) &* 0x100_0000_01B3; count &+= 1 }
     @inlinable mutating func lend(from n: UInt64) { lent |= ~0 &<< n & ~(~0 &<< count) }
@@ -142,9 +146,8 @@ public final class GPUSignature: Sendable {
             for _ in 0..<f.count {
                 switch f.kind {
                 case .reads, .writes: shape.append(GPUShape.array, stride: f.stride)
-                case .value: shape.append(f.type.key)
                 case .texture: shape.append(GPUShape.texture)
-                case .sampler: shape.append(GPUShape.sampler)
+                case .value, .sampler, .scene, .functions, .commands, .pipeline: shape.append(f.type.key)
                 }
             }
             if isCount { isCount = false; continue }
@@ -160,12 +163,20 @@ public final class GPUSignature: Sendable {
             let what = t.pointee == ValueType(.uint8) && f.stride > 1 ? "structs of \(f.stride) bytes" : name(t.pointee)
             return "an array of \(what)\(f.kind == .writes ? " to write to" : "")"
         }
-        return f.kind == .texture ? (f.count > 1 ? "\(f.count) textures" : "a texture") : f.kind == .sampler ? "a sampler" : name(t)
+        return switch f.kind {
+        case .texture: f.count > 1 ? "\(f.count) textures" : "a texture"
+        case .sampler: "a sampler"
+        case .scene: t.detail == 0 ? "a shape for rays" : "a scene for rays"
+        case .functions: "functions"
+        case .commands: "a list of commands"
+        case .pipeline: t.detail == 0 ? "a pipeline for commands" : "a kernel for commands"
+        case .reads, .writes, .value: name(t)
+        }
     }
     private static func name(_ t: ValueType) -> String {
         let s = switch t.scalar {
         case .bool: "Bool"; case .int8: "Int8"; case .uint8: "UInt8"; case .int16: "Int16"; case .uint16: "UInt16"; case .int32: "Int32"; case .uint32: "UInt32"
-        case .int64: "Int64"; case .uint64: "UInt64"; case .half: "Float16"; case .float: "Float"
+        case .int64: "Int64"; case .uint64: "UInt64"; case .half: "Float16"; case .bfloat: "BFloat16"; case .float: "Float"
         }
         return t.lanes == 1 ? s : "SIMD\(t.lanes)<\(s)>"
     }
@@ -192,7 +203,8 @@ public struct GPUNothing: GPUValue {
 
 extension GPUArray: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(array: self) } }
 extension GPUTexture: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(texture: self) } }
-extension GPUSampler: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.put(address, size: 8, alignment: 8); a.members.append(GPUShape.sampler) } }
+extension GPUSampler: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(handle: address, of: Sampler.handleType) } }
+extension GPUFunctions: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(handle: address, of: Functions<Given, Result>.handleType) } }
 /// Several textures, of which the shader picks by number.
 extension Array: GPUValue where Element == GPUTexture { @inlinable public func append(to a: inout GPUArguments) { for t in self { a.append(texture: t) } } }
 
@@ -200,6 +212,9 @@ extension Float: GPUValue { @inlinable public func append(to a: inout GPUArgumen
 extension Float16: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
 extension UInt32: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
 extension Int32: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension UInt64: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension Int64: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension BFloat16: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
 extension UInt16: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
 extension Int16: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
 extension UInt8: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }

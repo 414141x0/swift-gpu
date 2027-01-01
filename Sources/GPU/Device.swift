@@ -20,6 +20,8 @@ public protocol GPUDevice: AnyObject {
     func read(_ array: GPUArray<UInt8>, into bytes: inout MutableRawSpan) throws(GPUError)
     /// Copies bytes to the GPU for what is submitted next. Nobody has to give them back: the memory is used again when the GPU is done with it.
     func temporary(_ bytes: RawSpan) throws(GPUError) -> GPUArray<UInt8>
+    /// Room for the same, which the program fills before it submits.
+    func temporary(byteCount: Int) throws(GPUError) -> GPUArray<UInt8>
     /// Reads or changes values where they are, without a copy. The GPU must not be working with them.
     func withContents<T: ConvertibleFromBytes & ConvertibleToBytes, Result>(of array: GPUArray<T>, _ body: (inout MutableSpan<T>) -> Result) throws(GPUError) -> Result
     /// Gives an array back, or all that it is a part of. If the GPU still works with it, this happens as soon as it doesn't.
@@ -40,7 +42,12 @@ public protocol GPUDevice: AnyObject {
     // MARK: Shaders
 
     func makePipeline(_ descriptor: GPUPipelineDescriptor) throws(GPUError) -> GPUPipeline
-    func makeKernel(_ shader: Shader) throws(GPUError) -> GPUKernel
+    func makeKernel(_ descriptor: GPUKernelDescriptor) throws(GPUError) -> GPUKernel
+    /// Functions of which the shaders of a kernel choose by number, in this order. The kernel has to have been made with them.
+    func makeFunctions<Given: Parts, Result: ShaderValue>(_ functions: [ShaderFunction<Given, Result>], for kernel: GPUKernel) throws(GPUError) -> GPUFunctions<Given, Result>
+    /// The same for the pixels of a pipeline.
+    func makeFunctions<Given: Parts, Result: ShaderValue>(_ functions: [ShaderFunction<Given, Result>], for pipeline: GPUPipeline) throws(GPUError) -> GPUFunctions<Given, Result>
+    func release<Given: Parts, Result: ShaderValue>(_ functions: GPUFunctions<Given, Result>)
 
     // MARK: Work
 
@@ -136,8 +143,10 @@ extension GPUDevice {
         try write(values, to: a)
         return a
     }
+    @inlinable public func makeArray<T: ConvertibleToBytes>(_ values: [T]) throws(GPUError) -> GPUArray<T> { try makeArray(values.span) }
     /// Copies values to the start of an array.
     @inlinable public func write<T: ConvertibleToBytes>(_ values: Span<T>, to array: GPUArray<T>) throws(GPUError) { try write(values.bytes, to: array.bound(to: UInt8.self)) }
+    @inlinable public func write<T: ConvertibleToBytes>(_ values: [T], to array: GPUArray<T>) throws(GPUError) { try write(values.span, to: array) }
     /// Copies values for what is submitted next. Nobody has to give them back.
     @inlinable public func temporary<T: ConvertibleToBytes>(_ values: Span<T>) throws(GPUError) -> GPUArray<T> { try temporary(values.bytes).bound(to: T.self) }
     /// Everything in an array. Wait for what writes it first.
@@ -149,6 +158,37 @@ extension GPUDevice {
     }
     @inlinable public func values<T: ConvertibleFromBytes & ConvertibleToBytes & ExpressibleByIntegerLiteral>(of array: GPUArray<T>) throws(GPUError) -> [T] { try values(of: array, repeating: 0) }
 
+    // Structs that are `@Storable` are written and read field by field.
+
+    @_disfavoredOverload @inlinable public func makeArray<T: Storable>(_ values: Span<T>) throws(GPUError) -> GPUArray<T> {
+        let a = try makeArray(of: T.self, count: values.count)
+        try write(values, to: a)
+        return a
+    }
+    @_disfavoredOverload @inlinable public func makeArray<T: Storable>(_ values: [T]) throws(GPUError) -> GPUArray<T> { try makeArray(values.span) }
+    @_disfavoredOverload @inlinable public func write<T: Storable>(_ values: Span<T>, to array: GPUArray<T>) throws(GPUError) {
+        guard values.count <= array.count else { throw .badHandle }
+        try withContents(of: array.bound(to: UInt8.self)) { all in
+            var bytes = all.mutableBytes
+            for i in values.indices { values[i].store(into: &bytes, at: i &* MemoryLayout<T>.stride) }
+        }
+    }
+    @_disfavoredOverload @inlinable public func write<T: Storable>(_ values: [T], to array: GPUArray<T>) throws(GPUError) { try write(values.span, to: array) }
+    @_disfavoredOverload @inlinable public func temporary<T: Storable>(_ values: Span<T>) throws(GPUError) -> GPUArray<T> {
+        let a = try temporary(byteCount: values.count &* MemoryLayout<T>.stride).bound(to: T.self)
+        try write(values, to: a)
+        return a
+    }
+    @_disfavoredOverload @inlinable public func values<T: Storable>(of array: GPUArray<T>) throws(GPUError) -> [T] {
+        try withContents(of: array.bound(to: UInt8.self)) { all in
+            let values = all.span, bytes = values.bytes
+            var out: [T] = []
+            out.reserveCapacity(array.count)
+            for i in array.indices { out.append(T(from: bytes, at: i &* MemoryLayout<T>.stride)) }
+            return out
+        }
+    }
+
     @inlinable public func write(_ pixels: Span<UInt8>, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError) {
         try write(pixels.bytes, bytesPerRow: bytesPerRow, to: texture, x: x, y: y, width: width, height: height)
     }
@@ -157,6 +197,8 @@ extension GPUDevice {
     @inlinable public func makeTexture(width: Int, height: Int, format: GPUPixelFormat, isWritable: Bool = false) throws(GPUError) -> GPUTexture {
         try makeTexture(GPUTextureDescriptor(width: width, height: height, format: format, isWritable: isWritable))
     }
+
+    @inlinable public func makeKernel(_ shader: Shader) throws(GPUError) -> GPUKernel { try makeKernel(GPUKernelDescriptor(shader)) }
 
     // MARK: Work
 

@@ -6,12 +6,34 @@ public import Shaders
 /// Shaders that draw, ready to run.
 public struct GPUPipeline: Hashable, BitwiseCopyable, Sendable {
     public let id: UInt32
-    @inlinable public init(id: UInt32) { self.id = id }
+    /// What shaders know it by that write commands, or 0 if it wasn't made for that.
+    public let address: UInt64
+    @inlinable public init(id: UInt32, address: UInt64 = 0) { self.id = id; self.address = address }
 }
 /// A shader that computes, ready to run.
 public struct GPUKernel: Hashable, BitwiseCopyable, Sendable {
-    public let id: UInt32
-    @inlinable public init(id: UInt32) { self.id = id }
+    public let id: UInt32, address: UInt64
+    @inlinable public init(id: UInt32, address: UInt64 = 0) { self.id = id; self.address = address }
+}
+/// Functions that a shader calls by number.
+///
+///     let wood = Shader.function("wood", of: Surface.self) { … }, glass = Shader.function("glass", of: Surface.self) { … }
+///     let shade = try gpu.makeKernel(Shade.self, calling: [wood.shader, glass.shader])
+///     let materials = try gpu.makeFunctions([wood, glass], for: shade.kernel)
+public struct GPUFunctions<Given: Parts, Result: ShaderValue>: BitwiseCopyable, Sendable {
+    public let id: UInt32, address: UInt64
+    /// Devices make them.
+    @inlinable public init(id: UInt32, address: UInt64) { self.id = id; self.address = address }
+}
+
+/// How to make a kernel.
+public struct GPUKernelDescriptor: Sendable {
+    public var shader: Shader
+    /// Functions that the shader may call without knowing them, see ``GPUFunctions``.
+    public var functions: [Shader]
+    /// Whether commands use it that a shader has written.
+    public var isForCommands = false
+    public init(_ shader: Shader, calling functions: [Shader] = []) { self.shader = shader; self.functions = functions }
 }
 
 /// How colours come together with those that are there. They are multiplied by their opacity.
@@ -39,6 +61,10 @@ public struct GPUPipelineDescriptor: Sendable {
     public var blending: GPUBlending
     /// How many samples a pixel has.
     public var sampleCount = 1
+    /// Functions that the shader for pixels may call without knowing them, see ``GPUFunctions``.
+    public var functions: [Shader] = []
+    /// Whether commands use it that a shader has written.
+    public var isForCommands = false
 
     public init(vertex: Shader, fragment: Shader, target: GPUPixelFormat = .bgra8, blending: GPUBlending = .over) { self.init(vertex: vertex, fragment: fragment, targets: [target], blending: blending) }
     public init(vertex: Shader, fragment: Shader? = nil, targets: [GPUPixelFormat], depth: GPUPixelFormat? = nil, blending: GPUBlending = .over) {

@@ -18,6 +18,8 @@ protocol Sheet: AnyObject {
     func dispatch(_ jobs: any MetalJobs, as found: Place, group: MTLSize)
     /// Copies wait for everything before them, and everything after them waits for them.
     func copy(_ body: (any MetalCopies) -> Void) throws(GPUError)
+    /// Jobs that the GPU has written into a list.
+    func run(_ list: any MTLIndirectCommandBuffer, _ part: Range<Int>) throws(GPUError)
 
     func draws(_ targets: Targets) throws(GPUError) -> any MetalDraws
     /// Gives the next draws their arguments, and where to tell of mistakes.
@@ -66,11 +68,13 @@ final class Lane {
         if let new {
             let done = progress.done
             guard let sheet = if let i = sheets.firstIndex(where: { $0.end <= done }) { sheets.remove(at: i).sheet } else { NewSheet(new) } else { throw .failed }
-            sheet.begin(after: after)
+            sheet.begin(after: after, log: device.log)
             return sheet
         }
         #endif
-        guard let buffer = old?.makeCommandBufferWithUnretainedReferences() else { throw .failed }
+        let d = MTLCommandBufferDescriptor()
+        d.retainedReferences = false; d.logState = device.log
+        guard let buffer = old?.makeCommandBuffer(descriptor: d) else { throw .failed }
         return OldSheet(buffer, device, after: after)
     }
     /// Hands a sheet over, or only ends it.
@@ -98,7 +102,7 @@ final class Lane {
 
 /// What a pass draws into, for either way.
 struct Targets {
-    let colors: [(texture: any MTLTexture, resolve: (any MTLTexture)?, clear: SIMD4<Float>?)], depth: (texture: any MTLTexture, hasStencil: Bool)?, clearDepth: Float?, clearStencil: UInt8?
+    let colors: [(texture: any MTLTexture, resolve: (any MTLTexture)?, clear: SIMD4<Float>?)], depth: (texture: any MTLTexture, hasStencil: Bool)?, clearDepth: Float?, clearStencil: UInt8?, tile: GPUTile?
 
     /// Writes it down for a pass, whichever kind of description that is.
     func describe(_ all: MTLRenderPassColorAttachmentDescriptorArray, _ depth: MTLRenderPassDepthAttachmentDescriptor?, _ stencil: MTLRenderPassStencilAttachmentDescriptor?) {
@@ -123,10 +127,15 @@ public struct MetalFrame {
     public func present() { commands?.waitUntilScheduled(); drawable.present() }
 }
 
+extension GPUTile {
+    /// Gives each room its place in the memory of a tile, where all shaders find it.
+    func layOut(for e: any MetalDraws) { var end = 0; for (i, n) in rooms.enumerated() where n > 0 { e.setThreadgroupMemoryLength(n, offset: end, index: i); end += n } }
+}
 extension MTLStages {
-    static var everything: MTLStages { [.dispatch, .blit, .vertex, .object, .mesh, .fragment] }
-    static var drawing: MTLStages { [.vertex, .object, .mesh, .fragment] }
-    static var working: MTLStages { [.dispatch, .blit] }
+    static var everything: MTLStages { [.dispatch, .blit, .accelerationStructure, .vertex, .object, .mesh, .fragment, .tile] }
+    static var drawing: MTLStages { [.vertex, .object, .mesh, .fragment, .tile] }
+    static var painting: MTLStages { [.fragment, .tile] }
+    static var working: MTLStages { [.dispatch, .blit, .accelerationStructure] }
 }
 
 // MARK: - Metal 4
@@ -148,7 +157,11 @@ final class NewSheet: Sheet {
         self.queue = queue; buffer = b; allocator = a; table = t
     }
     /// The GPU must be done with what was in it before.
-    func begin(after: [Signal]) { self.after = after; allocator.reset(); buffer.beginCommandBuffer(allocator: allocator); drawables = []; isConcurrent = false; hasWork = false; mustWait = false }
+    func begin(after: [Signal], log: (any MTLLogState)?) {
+        self.after = after; allocator.reset(); drawables = []
+        if let log { let o = MTL4CommandBufferOptions(); o.logState = log; buffer.beginCommandBuffer(allocator: allocator, options: o) } else { buffer.beginCommandBuffer(allocator: allocator) }
+       ; isConcurrent = false; hasWork = false; mustWait = false
+    }
 
     private func open() throws(GPUError) -> any MTL4ComputeCommandEncoder {
         if let encoder { return encoder }
@@ -178,16 +191,31 @@ final class NewSheet: Sheet {
         hasWork = true; mustWait = true
     }
 
+    func run(_ list: any MTLIndirectCommandBuffer, _ part: Range<Int>) throws(GPUError) {
+        if hasWork, !isConcurrent || mustWait { barrier() }
+        metal4_jobs(try open()).executeCommands(in: list, NSRange(part))
+        // The list has set its own kernels.
+        hasWork = true; kernel = nil; opened = nil
+    }
+    /// Builds what rays can hit. Several that are built at the same time don't wait for each other.
+    func rays(_ body: (any MTL4ComputeCommandEncoder) -> Void) throws(GPUError) {
+        if hasWork, !isConcurrent || mustWait { barrier() }
+        body(try open())
+        hasWork = true
+    }
+
     func draws(_ targets: Targets) throws(GPUError) -> any MetalDraws {
         end()
         let d = MTL4RenderPassDescriptor()
         targets.describe(d.colorAttachments, d.depthAttachment, d.stencilAttachment)
+        if let t = targets.tile { d.tileWidth = t.width; d.tileHeight = t.height; d.imageblockSampleLength = t.bytesPerPixel; d.threadgroupMemoryLength = t.rooms.reduce(0, +) }
         guard let e = buffer.makeRenderCommandEncoder(descriptor: d) else { throw .failed }
         // Pixels wait for the pixels before them, but corners don't, so that two passes can overlap.
         e.barrier(afterQueueStages: .working, beforeStages: .drawing, visibilityOptions: .device)
-        e.barrier(afterQueueStages: .fragment, beforeStages: .fragment, visibilityOptions: .device)
-        e.setArgumentTable(table, stages: [.vertex, .object, .mesh, .fragment])
+        e.barrier(afterQueueStages: .painting, beforeStages: .painting, visibilityOptions: .device)
+        e.setArgumentTable(table, stages: [.vertex, .object, .mesh, .fragment, .tile])
         drawing = e
+        targets.tile?.layOut(for: metal4_draws(e))
         return metal4_draws(e)
     }
     func give(_ p: Pipeline, _ offset: Int, in page: Place) { table.setAddress(page.address + UInt64(offset), index: 0); if let report = p.program.report { table.setAddress(report.address, index: 1) } }
@@ -266,21 +294,30 @@ final class OldSheet: Sheet {
         e.endEncoding()
     }
 
+    func run(_ list: any MTLIndirectCommandBuffer, _ part: Range<Int>) throws(GPUError) { metal_jobs(try open()).executeCommands(in: list, NSRange(part)); kernel = nil; last = nil }
+
     func draws(_ targets: Targets) throws(GPUError) -> any MetalDraws {
         end()
         let d = MTLRenderPassDescriptor()
         targets.describe(d.colorAttachments, d.depthAttachment, d.stencilAttachment)
+        #if !targetEnvironment(simulator)
+        if let t = targets.tile { d.tileWidth = t.width; d.tileHeight = t.height; d.imageblockSampleLength = t.bytesPerPixel; d.threadgroupMemoryLength = t.rooms.reduce(0, +) }
+        #endif
         guard let e = buffer.makeRenderCommandEncoder(descriptor: d) else { throw .failed }
         if device.isResident {
             e.barrier(afterQueueStages: .working, beforeStages: .drawing)
-            e.barrier(afterQueueStages: .fragment, beforeStages: .fragment)
+            e.barrier(afterQueueStages: .painting, beforeStages: .painting)
         } else { for b in device.buffers.all { e.useResource(b.buffer, usage: .read, stages: [.vertex, .fragment]) } }
         drawing = e
+        targets.tile?.layOut(for: metal_draws(e))
         return metal_draws(e)
     }
     func give(_ pipeline: Pipeline, _ offset: Int, in page: Place) {
         guard let e = drawing else { return }
         func set(_ b: any MTLBuffer, _ offset: Int, _ i: Int) {
+            #if !targetEnvironment(simulator)
+            if pipeline.isForTiles { return e.setTileBuffer(b, offset: offset, index: i) }
+            #endif
             if pipeline.mesh != nil { e.setObjectBuffer(b, offset: offset, index: i); e.setMeshBuffer(b, offset: offset, index: i) } else { e.setVertexBuffer(b, offset: offset, index: i) }
             e.setFragmentBuffer(b, offset: offset, index: i)
         }

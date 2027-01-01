@@ -18,7 +18,7 @@ import Testing
 }
 /// All kinds of arguments, over several lines, and threads that share memory.
 @Kernel(group: 8) struct Mixture<T: HostNumber & BitwiseCopyable> {
-    struct Row: BitwiseCopyable { var low: SIMD2<Float>, high: UInt32 }
+    @Storable struct Row: BitwiseCopyable { var low: SIMD2<Float>, high: UInt32 }
     let rows: Reads<Row>
     let totals: Shares<UInt32>,
         extra: Reads<T>
@@ -70,8 +70,7 @@ import Testing
         let gpu = try MetalDevice(), mix = try gpu.makeKernel(Mixture<UInt16>.self)
         let picture = try gpu.makeTexture(width: 1, height: 1, format: .rgba32Float), canvas = try gpu.makeTexture(width: 8, height: 2, format: .rgba32Float)
         try gpu.write(([1, 2, 3, 4] as [Float]).span.bytes, bytesPerRow: 16, to: picture, x: 0, y: 0, width: 1, height: 1)
-        let words: [UInt32] = [Float(1).bitPattern, Float(10).bitPattern, 5, 0, Float(2).bitPattern, Float(20).bitPattern, 7, 0]
-        let rows = try gpu.makeArray(words.span).bound(to: Mixture<UInt16>.Row.self), totals = try gpu.makeArray(([0, 0] as [UInt32]).span), extra = try gpu.makeArray(of: UInt16.self, count: 9)
+        let rows = try gpu.makeArray([Mixture<UInt16>.Row(low: [1, 10], high: 5), .init(low: [2, 20], high: 7)]), totals = try gpu.makeArray(([0, 0] as [UInt32]).span), extra = try gpu.makeArray(of: UInt16.self, count: 9)
         try await gpu.run(mix(count: SIMD2(8, 2), rows: rows, totals: totals, extra: extra, picture: picture, canvas: canvas, shift: [1, 100], count: 1000))
         #expect(try gpu.values(of: totals) == [16 * 7, 1109])
         let pixels = try gpu.pixels(of: canvas), last = pixels.count - 16
@@ -94,9 +93,9 @@ import Testing
         let pictures = try [SIMD4<UInt8>(255, 0, 0, 255), [0, 255, 0, 255]].map { c in
             let t = try gpu.makeTexture(width: 1, height: 1, format: .rgba8), bytes = [c.x, c.y, c.z, c.w]
             try gpu.write(bytes.span.bytes, bytesPerRow: 4, to: t, x: 0, y: 0, width: 1, height: 1)
-            return t.address
+            return Stored<Texture<Float>>(t)
         }
-        let places = try gpu.makeArray(([[-0.5, 0], [0.5, 0]] as [SIMD2<Float>]).span), all = try gpu.makeArray(pictures.span)
+        let places = try gpu.makeArray(([[-0.5, 0], [0.5, 0]] as [SIMD2<Float>]).span), all = try gpu.makeArray(pictures)
         try gpu.wait(for: gpu.submit { c throws(GPUError) in
             try c.draw(into: target, clearColor: .zero) { d throws(GPUError) in try d.draw(dots(count: 2, centers: places, pictures: all, radius: 0.5, color: [1, 1, 1, 1])) }
         })

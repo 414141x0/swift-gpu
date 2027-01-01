@@ -64,7 +64,8 @@ public protocol GPUPipelineOfShaders: BitwiseCopyable, Sendable {
     init(_ pipeline: GPUPipeline)
 }
 extension GPUDevice {
-    @inlinable public func makeKernel<K: GPUShaderOfKernel>(_ type: K.Type) throws(GPUError) -> K.Kernel { K.Kernel(try makeKernel(K.shader)) }
+    /// - Parameter functions: Those that the shader may call by number. See ``makeFunctions(_:for:)``.
+    @inlinable public func makeKernel<K: GPUShaderOfKernel>(_ type: K.Type, calling functions: [Shader] = []) throws(GPUError) -> K.Kernel { K.Kernel(try makeKernel(GPUKernelDescriptor(K.shader, calling: functions))) }
     @inlinable public func makePipeline<D: GPUShadersOfDrawing>(_ type: D.Type, target: GPUPixelFormat = .bgra8, blending: GPUBlending = .over) throws(GPUError) -> D.Pipeline {
         try makePipeline(type, targets: [target], blending: blending)
     }
@@ -90,14 +91,16 @@ extension Vector: GPUArgument where T: GPUValue { public typealias Given = T }
 extension Reads: GPUArgument { public typealias Given = GPUArray<T>; public typealias Stored = T }
 extension Shares: GPUArgument { public typealias Given = GPUArray<T>; public typealias Stored = T }
 extension Writes: GPUArgument { public typealias Given = GPUArray<T>; public typealias Stored = T }
-extension Texture: GPUArgument { public typealias Given = GPUTexture }
-extension TextureLayers: GPUArgument { public typealias Given = GPUTexture }
-extension TextureCube: GPUArgument { public typealias Given = GPUTexture }
-extension TextureVolume: GPUArgument { public typealias Given = GPUTexture }
-extension TextureDepth: GPUArgument { public typealias Given = GPUTexture }
-/// An array with the `address` of each.
-extension Textures: GPUArgument { public typealias Given = GPUArray<UInt64>; public typealias Stored = UInt64 }
-extension Canvas: GPUArgument { public typealias Given = GPUTexture }
-extension CanvasLayers: GPUArgument { public typealias Given = GPUTexture }
-extension CanvasVolume: GPUArgument { public typealias Given = GPUTexture }
+// Textures of every form.
+extension TextureOf: GPUArgument { public typealias Given = GPUTexture }
+extension SamplesOf: GPUArgument { public typealias Given = GPUTexture }
+extension CanvasOf: GPUArgument { public typealias Given = GPUTexture }
+extension Layers: GPUArgument { public typealias Given = GPUTexture }
 extension Sampler: GPUArgument { public typealias Given = GPUSampler }
+extension Functions: GPUArgument { public typealias Given = GPUFunctions<Given, Result> }
+/// An array with the number of each.
+extension Handles: GPUArgument { public typealias Given = GPUArray<Shaders.Stored<H>>; public typealias Stored = Shaders.Stored<H> }
+
+// The same in structs of the program.
+extension Stored where H: TextureView { @inlinable public init(_ t: GPUTexture) { self.init(id: t.address) } }
+extension Stored where H == Sampler { @inlinable public init(_ s: GPUSampler) { self.init(id: s.address) } }

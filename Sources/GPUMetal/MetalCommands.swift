@@ -4,6 +4,7 @@
 #if canImport(Metal)
 import CMetalBytes
 public import GPU
+public import GPULists
 public import Metal
 
 /// Work that is taken down for a `MetalDevice`. Use it only where `submit` hands it to you.
@@ -86,9 +87,9 @@ public struct MetalCommands: GPUCommands {
         for c in targets.colors { colors.append((try device.textures.find(c.texture.id).texture, try c.resolve.map { r throws(GPUError) in try device.textures.find(r.id).texture }, c.clear)) }
         let depth = try targets.depth.map { d throws(GPUError) in try device.textures.find(d.id) }
         guard let first = colors.first?.0 ?? depth?.texture else { throw .failed }
-        let e = try sheet.draws(Targets(colors: colors, depth: depth.map { ($0.texture, $0.format == .depth32FloatStencil8) }, clearDepth: targets.clearDepth, clearStencil: targets.clearStencil))
+        let e = try sheet.draws(Targets(colors: colors, depth: depth.map { ($0.texture, $0.format == .depth32FloatStencil8) }, clearDepth: targets.clearDepth, clearStencil: targets.clearStencil, tile: targets.tile))
         defer { sheet.end() }
-        var drawing = MetalDrawing(device: device, sheet: sheet, encoder: e, pen: pen, width: first.width, height: first.height, hasDepth: depth != nil)
+        var drawing = MetalDrawing(device: device, sheet: sheet, encoder: e, pen: pen, width: first.width, height: first.height, hasDepth: depth != nil, tile: targets.tile)
         defer { pen = drawing.pen }
         try body(&drawing)
     }
@@ -102,12 +103,12 @@ public struct MetalCommands: GPUCommands {
 /// What is painted into one texture.
 public struct MetalDrawing: GPUDrawing {
     let device: MetalDevice, sheet: any Sheet, encoder: any MetalDraws
-    let width: Int, height: Int, hasDepth: Bool
+    let width: Int, height: Int, hasDepth: Bool, tile: GPUTile?
     private(set) var pen: Pen
     private var last: (id: UInt32, pipeline: Pipeline)?, depth = GPUDepth.ignored, stencil: GPUStencil?, culling = GPUDraw.Culling.none
 
-    init(device: MetalDevice, sheet: any Sheet, encoder: any MetalDraws, pen: Pen, width: Int, height: Int, hasDepth: Bool) {
-        self.device = device; self.pen = pen; self.sheet = sheet; self.encoder = encoder; self.width = width; self.height = height; self.hasDepth = hasDepth
+    init(device: MetalDevice, sheet: any Sheet, encoder: any MetalDraws, pen: Pen, width: Int, height: Int, hasDepth: Bool, tile: GPUTile?) {
+        self.device = device; self.pen = pen; self.sheet = sheet; self.encoder = encoder; self.width = width; self.height = height; self.hasDepth = hasDepth; self.tile = tile
     }
 
     public mutating func draw(_ draw: borrowing GPUDraw) throws(GPUError) {
@@ -118,12 +119,7 @@ public struct MetalDrawing: GPUDrawing {
         try pipeline.program.signature.check(draw.arguments)
         if case .exactly(let n) = draw.count, min(n.x, n.y) <= 0 { return }
         if !device.hasAddresses { sheet.bind(try device.bound(draw.arguments)) }
-        if draw.depth != depth || draw.stencil != stencil {
-            guard hasDepth else { throw .badArguments("The pass has no texture for depth.") }
-            encoder.setDepthStencilState(try device.depthState(draw.depth, draw.stencil))
-            if let s = draw.stencil { encoder.setStencilReferenceValue(UInt32(s.reference)) }
-            depth = draw.depth; stencil = draw.stencil
-        }
+        try look(draw.depth, draw.stencil)
         if draw.culling != culling { culling = draw.culling; encoder.setCullMode(culling == .none ? .none : culling == .front ? .front : .back) }
         let offset = try pen.write(draw.arguments, for: pipeline.program.signature, device)
         if let page = pen.page { sheet.give(pipeline, offset, in: page) }
@@ -152,6 +148,14 @@ public struct MetalDrawing: GPUDrawing {
         case .found(let a): sheet.draw(shape, as: try found(a, 4))
         }
     }
+    /// How what comes next looks at depth.
+    private mutating func look(_ d: GPUDepth, _ s: GPUStencil?) throws(GPUError) {
+        if d == depth, s == stencil { return }
+        guard hasDepth else { throw .badArguments("The pass has no texture for depth.") }
+        encoder.setDepthStencilState(try device.depthState(d, s))
+        if let s { encoder.setStencilReferenceValue(UInt32(s.reference)) }
+        depth = d; stencil = s
+    }
     private func found(_ a: GPUArray<UInt32>, _ count: Int) throws(GPUError) -> Place { if a.count >= count { try device.place(a) } else { throw .badHandle } }
 
     public mutating func viewport(x: Float, y: Float, width: Float, height: Float) {
@@ -160,6 +164,34 @@ public struct MetalDrawing: GPUDrawing {
     public mutating func clip(x: Int, y: Int, width w: Int, height h: Int) {
         let l = min(max(x, 0), width), t = min(max(y, 0), height), r = min(max(x + w, l), width), b = min(max(y + h, t), height)
         encoder.setScissorRect(MTLScissorRect(x: l, y: t, width: r - l, height: b - t))
+    }
+}
+
+extension MetalCommands: GPUListCommands {
+    public mutating func run(_ list: GPUJobList, _ part: Range<Int>) throws(GPUError) {
+        guard part.lowerBound >= 0, part.upperBound <= list.count else { throw .badHandle }
+        try sheet.run(device.lists.find(list.id), part)
+        last = nil
+    }
+}
+extension MetalDrawing: GPUListDrawing {
+    public mutating func draw(_ list: GPUDrawList, _ part: Range<Int>, depth: GPUDepth) throws(GPUError) {
+        guard part.lowerBound >= 0, part.upperBound <= list.count else { throw .badHandle }
+        try look(depth, nil)
+        encoder.executeCommands(in: try device.lists.find(list.id), NSRange(part))
+        last = nil
+    }
+}
+extension MetalDrawing: GPUTileDrawing {
+    public mutating func run(_ kernel: GPUTileKernel, _ arguments: borrowing GPUArguments) throws(GPUError) {
+        guard let tile else { throw .badArguments("The pass has no tiles: see GPUTargets.tile.") }
+        let k = try device.tileKernels.find(kernel.id)
+        try k.program.signature.check(arguments)
+        encoder.setRenderPipelineState(k.state)
+        last = nil
+        let offset = try pen.write(arguments, for: k.program.signature, device)
+        if let page = pen.page { sheet.give(k, offset, in: page) }
+        encoder.dispatchThreadsPerTile(MTLSize(width: tile.width, height: tile.height, depth: 1))
     }
 }
 #endif
