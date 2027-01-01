@@ -223,6 +223,25 @@ struct MetalTests {
         for (i, o) in outs.enumerated() { #expect(try gpu.values(of: o).allSatisfy { $0 == Float(i + 1) * 2 + 1 }) }
     }
 
+    private struct Shelf { var books: StoredArray<Float>, number: UInt32, name: SIMD2<Float> }
+    private static func words(_ a: StoredArray<Float>, _ n: UInt32) -> [UInt32] { [UInt32(truncatingIfNeeded: a.address), UInt32(a.address >> 32), a.count, n, 0, Float(2 * n).bitPattern] }
+    @Test("Arrays can be found in memory, and shaders don't leave them either", arguments: ways)
+    func storedArrays(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4), numbers = (0..<100).map { Float($0) }, all = try gpu.makeArray(numbers.span)
+        let shelves = Self.words(all[10..<20].stored, 1) + Self.words(all[40..<43].stored, 2) + Self.words(StoredArray(address: 0, count: 0), 3)
+        let shader = Shader.kernel("sums") { p in
+            let shelf = p.reads(of: Shelf.self)[p.index], books = shelf.books, pairs = books.bound(to: SIMD2<Float>.self), out = p.writes(float4.self)
+            @Local var sum: float = 0
+            For(0..<books.count) { sum += books[$0] }
+            out[p.own] = float4(sum, books[1000], float(shelf.number) + shelf.name.y, pairs.from(1)[1].x + float(pairs.count) * 1000)
+        }
+        let out = try gpu.makeArray(of: SIMD4<Float>.self, count: 3), kernel = try gpu.makeKernel(shader)
+        let words = try gpu.makeArray(shelves.span), from = words.bound(to: Shelf.self)
+        try gpu.wait(for: gpu.submit { c throws(GPUError) in try c.run(kernel, count: 3, from, out) })
+        let found = try gpu.values(of: out, repeating: .zero)
+        #expect(found[0] == [145, 19, 3, 5014] && found[1] == [123, 42, 6, 1040])
+        #expect(found[2] == [0, 0, 9, 0])
+    }
     static let far = Shader.kernel("far") { p in let from = p.reads(float.self), to = p.shares(float.self), by = p.value(uint.self); to[p.index + by] = from[p.index + by] + 1 }
     @Test("An index that there isn't leads nowhere", arguments: ways)
     func indices(_ metal4: Bool) throws {

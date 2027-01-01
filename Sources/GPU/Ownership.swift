@@ -50,7 +50,7 @@ public struct GPUUniqueTexture<Device: GPUDevice>: ~Copyable {
 public struct GPUAccess: ~Copyable {
     @usableFromInline var arguments = GPUArguments()
     @usableFromInline var uses = GPUUses()
-    @inlinable init() {}
+    @inlinable public init() {}
 
     @inlinable public mutating func value(_ value: some GPUValue) { arguments.append(value) }
     @inlinable public mutating func reads<T, D: GPUDevice>(_ a: borrowing GPUUniqueArray<T, D>) { reads(a.array) }
@@ -76,6 +76,12 @@ extension GPUDrawing {
         one.depth = depth
         try draw(one)
     }
+}
+
+/// A job with memory that has an owner, and what it does with it.
+public struct GPUOwnedJob: ~Copyable {
+    public let kernel: GPUKernel, count: GPUCount, access: GPUAccess
+    @inlinable public init(_ kernel: GPUKernel, count: GPUCount, _ access: consuming GPUAccess) { self.kernel = kernel; self.count = count; self.access = access }
 }
 
 /// Who reads and writes what since everybody waited last.
@@ -116,12 +122,18 @@ public struct GPUWork<Commands: GPUCommands>: ~Copyable {
     @usableFromInline var uses = GPUUses()
     @inlinable init(_ commands: Commands) { self.commands = commands }
 
+    /// A job of a kernel that was made from a struct. See ``Kernel(group:precise:)``.
+    @inlinable public mutating func run(_ job: borrowing GPUOwnedJob) throws(GPUError) { try run(job.kernel, count: job.count, job.access) }
     /// - Parameter arguments: Says what the job gets, in the order in which the shader asks for it.
     @inlinable public mutating func run(_ kernel: GPUKernel, count: GPUCount, _ arguments: (inout GPUAccess) -> Void) throws(GPUError) {
         var access = GPUAccess()
         arguments(&access)
-        if case .found(let a) = count { access.uses.add(GPUUses.One(a, writes: false)) }
-        if uses.meet(access.uses) { try commands.barrier() }
+        try run(kernel, count: count, access)
+    }
+    @inlinable mutating func run(_ kernel: GPUKernel, count: GPUCount, _ access: borrowing GPUAccess) throws(GPUError) {
+        var all = access.uses
+        if case .found(let a) = count { all.add(GPUUses.One(a, writes: false)) }
+        if uses.meet(all) { try commands.barrier() }
         try commands.run(kernel, count: count, access.arguments)
     }
     @inlinable public mutating func run(_ kernel: GPUKernel, count: Int, _ arguments: (inout GPUAccess) -> Void) throws(GPUError) {

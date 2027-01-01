@@ -13,10 +13,10 @@ let package = Package(
     ],
     dependencies: [.package(path: "../swift-shaders"), .package(url: "https://github.com/414141x0/swift-sync", from: "0.2.1")],
     targets: [
-        .target(name: "GPU", dependencies: [.product(name: "Shaders", package: "swift-shaders"), .product(name: "ShaderIR", package: "swift-shaders")], swiftSettings: settings),
+        .target(name: "GPU", dependencies: [.product(name: "Shaders", package: "swift-shaders"), .product(name: "ShaderIR", package: "swift-shaders"), .product(name: "ShaderDialect", package: "swift-shaders")], swiftSettings: settings),
         // The header says how large everything is, so that Swift needs no pointers.
         .systemLibrary(name: "CMetalBytes"),
         .target(name: "GPUMetal", dependencies: ["GPU", "CMetalBytes", .product(name: "AIR", package: "swift-shaders"), .product(name: "Sync", package: "swift-sync")], swiftSettings: settings + [.enableExperimentalFeature("SafeInteropWrappers")]),
-        .testTarget(name: "GPUTests", dependencies: ["GPU", "GPUMetal", .product(name: "Shaders", package: "swift-shaders")], swiftSettings: settings),
+        .testTarget(name: "GPUTests", dependencies: ["GPU", "GPUMetal", .product(name: "Shaders", package: "swift-shaders"), .product(name: "ShaderDialect", package: "swift-shaders")], swiftSettings: settings),
     ]
 )

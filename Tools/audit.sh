@@ -35,7 +35,10 @@ for folder in $sync/Sync $shaders/ShaderIR $shaders/Shaders $root/Sources/GPU; d
         print "$m: contains unsafe code"; failed=1
     fi
 done
-# What must not compile: each of these does one thing that would let two get at the same memory.
+# The program that writes `@Kernel` and `@Drawing` down.
+$swiftc -O -swift-version 6 -parse-as-library -module-name ShaderDialectPlugin -o $out/plugin $shaders/ShaderDialectPlugin/*.swift
+flags+=(-load-plugin-executable $out/plugin#ShaderDialectPlugin)
+# What must not compile: each of these does one thing that would let two get at the same memory, or a shader at something else than it was made for.
 for f in $root/Tools/refused/*.swift; do
     if $swiftc $flags -module-name Refused -emit-object -o $out/refused.o $f 2> $out/log; then
         print "${f:t}: compiles, but must not"; failed=1

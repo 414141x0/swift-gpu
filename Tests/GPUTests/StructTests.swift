@@ -1,0 +1,80 @@
+// Shaders as structs, which are checked by the compiler.
+
+import GPU
+import GPUMetal
+import ShaderDialect
+import Shaders
+import Testing
+
+@Kernel struct Scale {
+    /// What comes from elsewhere, and where it goes.
+    let from: Reads<Float>, to: Writes<Float>, factor: float
+    static let most: Float = 1000
+    @OnGPU func body(_ thread: KernelInputs) {
+        var x = from[thread.index] * factor
+        if x > float(Self.most) { x = 0 }
+        to[thread.own] = x
+    }
+}
+/// All kinds of arguments, over several lines, and threads that share memory.
+@Kernel(group: 8) struct Mixture<T: HostNumber & BitwiseCopyable> {
+    struct Row: BitwiseCopyable { var low: SIMD2<Float>, high: UInt32 }
+    let rows: Reads<Row>
+    let totals: Shares<UInt32>,
+        extra: Reads<T>
+    let picture: Texture<Float>; let canvas: Canvas<Float>
+    let shift: uint2
+    let isNothing = false, count: uint
+    func body(_ thread: KernelInputs) {
+        let row = rows[thread.index & 1]
+        totals.atomic(0).add(row.high + shift.x)
+        canvas[thread.position.xy] = picture[uint2(0, 0)] + float4(row.low.y)
+        If(thread.index == 0) { totals[1] = extra.count + shift.y + count }
+    }
+}
+@Drawing struct Halves {
+    let colors: Reads<SIMD4<Float>>, border: float
+    struct Corner: Varyings { var at = float(); mutating func visit(_ v: inout VaryingVisitor) { v.straight(&at) } }
+    func corner(_ v: VertexInputs) -> (float4, Corner) { let p = float2(float(v.vertex & 1), float(v.vertex >> 1)) * 2 - 1; return (float4(p, 0, 1), Corner(at: p.x)) }
+    func pixel(_ p: FragmentInputs, _ c: Corner) -> float4 { colors[select(c.at < border, uint(0), 1)] }
+}
+
+@Suite("Shaders as structs") struct StructTests {
+    @Test("A kernel is called with what its constants say") func kernels() async throws {
+        let gpu = try MetalDevice(), scale = try gpu.makeKernel(Scale.self)
+        let from = try gpu.makeArray(([1, 2, 3, 400] as [Float]).span), to = try gpu.makeArray(of: Float.self, count: 4)
+        try await gpu.run(scale(count: 4, from: from, to: to, factor: 3))
+        #expect(try gpu.values(of: to) == [3, 6, 9, 0])
+        try await gpu.run(scale(count: 2, from: from[2...], to: to[1..<3], factor: 2))
+        #expect(try gpu.values(of: to) == [3, 6, 800, 0])
+    }
+    @Test("All kinds of arguments get where they belong") func mixture() async throws {
+        let gpu = try MetalDevice(), mix = try gpu.makeKernel(Mixture<UInt16>.self)
+        let picture = try gpu.makeTexture(width: 1, height: 1, format: .rgba32Float), canvas = try gpu.makeTexture(width: 8, height: 2, format: .rgba32Float)
+        try gpu.write(([1, 2, 3, 4] as [Float]).span.bytes, bytesPerRow: 16, to: picture, x: 0, y: 0, width: 1, height: 1)
+        let words: [UInt32] = [Float(1).bitPattern, Float(10).bitPattern, 5, 0, Float(2).bitPattern, Float(20).bitPattern, 7, 0]
+        let rows = try gpu.makeArray(words.span).bound(to: Mixture<UInt16>.Row.self), totals = try gpu.makeArray(([0, 0] as [UInt32]).span), extra = try gpu.makeArray(of: UInt16.self, count: 9)
+        try await gpu.run(mix(count: SIMD2(8, 2), rows: rows, totals: totals, extra: extra, picture: picture, canvas: canvas, shift: [1, 100], count: 1000))
+        #expect(try gpu.values(of: totals) == [16 * 7, 1109])
+        let pixels = try gpu.pixels(of: canvas), last = pixels.count - 16
+        #expect(pixels.withUnsafeBytes { unsafe $0.loadUnaligned(fromByteOffset: last, as: SIMD4<Float>.self) } == [21, 22, 23, 24])
+    }
+    @Test("What is read and written follows from the types") func owned() async throws {
+        let gpu = try MetalDevice(), scale = try gpu.makeKernel(Scale.self), n = 1000, numbers = (0..<n).map { Float($0 % 100) }
+        let from = try GPUUniqueArray(numbers.span, on: gpu)
+        var twice = try GPUUniqueArray<Float, _>(count: n, on: gpu), thrice = try GPUUniqueArray<Float, _>(count: n, on: gpu), six = try GPUUniqueArray<Float, _>(count: n, on: gpu)
+        try await gpu.perform { work throws(GPUError) in
+            try work.run(scale(count: n, from: from, to: &twice, factor: 2))
+            try work.run(scale(count: n, from: from, to: &thrice, factor: 3))
+            try work.run(scale(count: n, from: twice, to: &six, factor: 3))
+        }
+        #expect(try six.values() == numbers.map { $0 * 6 })
+        #expect(try thrice.values()[99] == 297)
+    }
+    @Test("A drawing is called the same way") func drawings() throws {
+        let gpu = try MetalDevice(), halves = try gpu.makePipeline(Halves.self, target: .rgba8), target = try gpu.makeTexture(width: 4, height: 1, format: .rgba8)
+        let colors = try gpu.makeArray(([[1, 0, 0, 1], [0, 1, 0, 1]] as [SIMD4<Float>]).span)
+        try gpu.wait(for: gpu.submit { c throws(GPUError) in try c.draw(into: target, clearColor: .zero) { d throws(GPUError) in try d.draw(halves(colors: colors, border: 0.5)) } })
+        #expect(try gpu.pixels(of: target) == [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255])
+    }
+}
