@@ -39,6 +39,24 @@ import Testing
     func pixel(_ p: FragmentInputs, _ c: Corner) -> float4 { colors[select(c.at < border, uint(0), 1)] }
 }
 
+/// Circles of one of many pictures. That of the README, with pictures.
+@Drawing struct Dots {
+    let centers: Reads<SIMD2<Float>>, pictures: Textures<Float>, radius: float, color: float4
+
+    struct Corner: Varyings {
+        var place = float2(), number = uint()
+        mutating func visit(_ v: inout VaryingVisitor) { v.straight(&place); v.flat(&number) }
+    }
+    func corner(_ v: VertexInputs) -> (float4, Corner) {
+        let place = float2(float(v.vertex & 1), float(v.vertex >> 1)) * 2 - 1
+        return (float4(centers[v.instance] + place * radius, 0, 1), Corner(place: place, number: v.instance))
+    }
+    func pixel(_ p: FragmentInputs, _ c: Corner) -> float4 {
+        let far = length(c.place)
+        return color * pictures[c.number].sample(c.place) * saturate((1 - far) / fwidth(far))
+    }
+}
+
 @Suite("Shaders as structs") struct StructTests {
     @Test("A kernel is called with what its constants say") func kernels() async throws {
         let gpu = try MetalDevice(), scale = try gpu.makeKernel(Scale.self)
@@ -70,6 +88,20 @@ import Testing
         }
         #expect(try six.values() == numbers.map { $0 * 6 })
         #expect(try thrice.values()[99] == 297)
+    }
+    @Test("A shader chooses among textures") func dots() throws {
+        let gpu = try MetalDevice(), dots = try gpu.makePipeline(Dots.self, target: .rgba8), target = try gpu.makeTexture(width: 16, height: 8, format: .rgba8)
+        let pictures = try [SIMD4<UInt8>(255, 0, 0, 255), [0, 255, 0, 255]].map { c in
+            let t = try gpu.makeTexture(width: 1, height: 1, format: .rgba8), bytes = [c.x, c.y, c.z, c.w]
+            try gpu.write(bytes.span.bytes, bytesPerRow: 4, to: t, x: 0, y: 0, width: 1, height: 1)
+            return t.address
+        }
+        let places = try gpu.makeArray(([[-0.5, 0], [0.5, 0]] as [SIMD2<Float>]).span), all = try gpu.makeArray(pictures.span)
+        try gpu.wait(for: gpu.submit { c throws(GPUError) in
+            try c.draw(into: target, clearColor: .zero) { d throws(GPUError) in try d.draw(dots(count: 2, centers: places, pictures: all, radius: 0.5, color: [1, 1, 1, 1])) }
+        })
+        let pixels = try gpu.pixels(of: target), row = (4 * 16) * 4
+        #expect(pixels[row + 16..<row + 20] == [255, 0, 0, 255] && pixels[row + 48..<row + 52] == [0, 255, 0, 255] && pixels[0..<4] == [0, 0, 0, 0])
     }
     @Test("A drawing is called the same way") func drawings() throws {
         let gpu = try MetalDevice(), halves = try gpu.makePipeline(Halves.self, target: .rgba8), target = try gpu.makeTexture(width: 4, height: 1, format: .rgba8)

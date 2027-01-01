@@ -95,6 +95,8 @@ extension TextureLayers: GPUArgument { public typealias Given = GPUTexture }
 extension TextureCube: GPUArgument { public typealias Given = GPUTexture }
 extension TextureVolume: GPUArgument { public typealias Given = GPUTexture }
 extension TextureDepth: GPUArgument { public typealias Given = GPUTexture }
+/// An array with the `address` of each.
+extension Textures: GPUArgument { public typealias Given = GPUArray<UInt64>; public typealias Stored = UInt64 }
 extension Canvas: GPUArgument { public typealias Given = GPUTexture }
 extension CanvasLayers: GPUArgument { public typealias Given = GPUTexture }
 extension CanvasVolume: GPUArgument { public typealias Given = GPUTexture }
