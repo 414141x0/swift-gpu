@@ -46,7 +46,7 @@ public struct GPUUniqueTexture<Device: GPUDevice>: ~Copyable {
     @inlinable public borrowing func pixels() throws(GPUError) -> [UInt8] { device.waitUntilIdle(); return try device.pixels(of: texture) }
 }
 
-/// What a job gets, in the order of the members of its struct, and what it does with it.
+/// What a job gets, in the order in which its shader asks for it, and what it does with it.
 public struct GPUAccess: ~Copyable {
     @usableFromInline var arguments = GPUArguments()
     @usableFromInline var uses = GPUUses()
@@ -116,18 +116,16 @@ public struct GPUWork<Commands: GPUCommands>: ~Copyable {
     @usableFromInline var uses = GPUUses()
     @inlinable init(_ commands: Commands) { self.commands = commands }
 
-    /// - Parameter arguments: Says what the job gets, in the order of the members of the shader's struct.
-    @inlinable public mutating func run(_ kernel: GPUKernel, count: GPUCount, groupSize: Int = 0, _ arguments: (inout GPUAccess) -> Void) throws(GPUError) {
+    /// - Parameter arguments: Says what the job gets, in the order in which the shader asks for it.
+    @inlinable public mutating func run(_ kernel: GPUKernel, count: GPUCount, _ arguments: (inout GPUAccess) -> Void) throws(GPUError) {
         var access = GPUAccess()
         arguments(&access)
         if case .found(let a) = count { access.uses.add(GPUUses.One(a, writes: false)) }
         if uses.meet(access.uses) { try commands.barrier() }
-        var job = GPUJob(kernel, count: count, access.arguments)
-        job.groupSize = groupSize
-        try commands.run(job)
+        try commands.run(kernel, count: count, access.arguments)
     }
-    @inlinable public mutating func run(_ kernel: GPUKernel, count: Int, groupSize: Int = 0, _ arguments: (inout GPUAccess) -> Void) throws(GPUError) {
-        try run(kernel, count: .exactly(SIMD3(count, 1, 1)), groupSize: groupSize, arguments)
+    @inlinable public mutating func run(_ kernel: GPUKernel, count: Int, _ arguments: (inout GPUAccess) -> Void) throws(GPUError) {
+        try run(kernel, count: .exactly(SIMD3(count, 1, 1)), arguments)
     }
     @inlinable public mutating func run(_ kernel: GPUKernel, width: Int, height: Int, _ arguments: (inout GPUAccess) -> Void) throws(GPUError) {
         try run(kernel, count: .exactly(SIMD3(width, height, 1)), arguments)

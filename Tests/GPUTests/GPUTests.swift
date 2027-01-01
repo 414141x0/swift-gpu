@@ -1,29 +1,40 @@
 import GPU
+import Shaders
 import Testing
 #if canImport(Metal)
 import GPUMetal
 import Metal
+// C has a type of this name too.
+typealias uint = Shaders.uint
+
+/// Every test runs with Metal 4 and with what was before it.
+let ways = [true, false]
 #endif
+
+func array<T>(_ type: T.Type = T.self, at place: UInt64 = 64, count: Int = 3) -> GPUArray<T> { GPUArray(id: 1, pointer: GPUPointer(rawValue: place), count: count) }
 
 @Suite("Arguments")
 struct ArgumentTests {
-    @Test("Members are laid out like those of a struct")
+    @Test("They are laid out as the shader expects them")
     func layout() {
-        let a = GPUArguments(UInt32(0x0403_0201), GPUPointer<Float>(rawValue: 5), Float(1), SIMD2<Float>(2, 3), SIMD4<Float>(4, 5, 6, 7))
+        let a = GPUArguments(UInt32(0x0403_0201), array(Float.self, at: 5, count: 7), Float(1), SIMD2<Float>(2, 3), SIMD4<UInt8>(9, 8, 7, 6), SIMD4<Float>(4, 5, 6, 7))
         let bytes = a.bytes
         let all = (0..<bytes.byteCount).map { bytes.load(fromByteOffset: $0, as: UInt8.self) }
-        #expect(all.count == 48)
+        #expect(all.count == 64)
         #expect(Array(all[0..<9]) == [1, 2, 3, 4, 0, 0, 0, 0, 5])
-        #expect(Array(all[16..<32]) == [0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 64, 64])
+        #expect(Array(all[16..<36]) == [7, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 9, 8, 7, 6])
     }
-    @Test("Shapes are the same for the same members")
-    func shapes() {
-        let a = GPUArguments(GPUPointer<Float>.null, UInt32(1)).shape
-        #expect(a.fits(GPUArguments(GPUPointer<Int32>.null, UInt32(7)).shape))
-        #expect(!a.fits(GPUArguments(GPUPointer<SIMD2<Float>>.null, UInt32(1)).shape))
-        #expect(a.fits(GPUArguments(GPUPointer<UInt8>.null, UInt32(1)).shape))
-        #expect(!a.fits(GPUArguments(GPUPointer<Float>.null, Float(1)).shape))
-        #expect(!a.fits(GPUArguments(UInt32(1), GPUPointer<Float>.null).shape))
+    @Test("Shapes are the same for the same arguments")
+    func shapes() throws {
+        let s = Shader.kernel("f") { p in _ = p.reads(float.self); _ = p.value(uint.self); _ = p.value(uchar4.self); _ = p.texture() }
+        let wanted = try GPUSignature([s]), bytes = SIMD4<UInt8>(1, 2, 3, 4), t = GPUTexture(id: 1, address: 3)
+        #expect(wanted.description == "an array of Float, UInt32, SIMD4<UInt8>, a texture")
+        #expect(wanted.shape == GPUArguments(array(Float.self), UInt32(7), bytes, t).shape && wanted.byteCount == GPUArguments(array(Float.self), UInt32(7), bytes, t).byteCount)
+        #expect(wanted.shape != GPUArguments(array(SIMD2<Float>.self), UInt32(1), bytes, t).shape)
+        #expect(wanted.shape != GPUArguments(array(Float.self), Float(1), bytes, t).shape)
+        #expect(wanted.shape != GPUArguments(UInt32(1), array(Float.self), bytes, t).shape)
+        #expect(wanted.shape != GPUArguments(array(Float.self), UInt32(7), bytes).shape)
+        #expect(throws: GPUError.self) { try GPUSignature([s, .vertex("g") { p in _ = p.reads(half.self); return float4() }]) }
     }
     @Test("Parts of arrays know where they are")
     func parts() {
@@ -36,23 +47,22 @@ struct ArgumentTests {
 #if canImport(Metal)
 @Suite("Metal")
 struct MetalTests {
-    static let head = "#include <metal_stdlib>\nusing namespace metal;\n"
-    static let source = head + """
-        struct Arguments { const device float4* corners; float4 color; texture2d<float> picture; };
-        struct Corner { float4 position [[position]]; };
-        vertex Corner corner(uint v [[vertex_id]], constant Arguments& a [[buffer(0)]]) { return { a.corners[v] }; }
-        fragment float4 color(Corner c [[stage_in]], constant Arguments& a [[buffer(0)]]) { return a.color * a.picture.read(uint2(c.position.xy)).r; }
-        """
+    struct Look: Sendable {
+        var corners: Reads<SIMD4<Float>>, color: float4, picture: Texture<Float>
+        init(_ p: some ShaderInputs) { corners = p.reads(float4.self); color = p.value(); picture = p.texture(of: Float.self) }
+    }
+    static let corner = Shader.vertex("corner") { Look($0).corners[$0.vertex] }
+    static let color = Shader.fragment("color") { p in let a = Look(p); return a.color * a.picture[uint2(p.position.xy)].r }
     static let corners: [SIMD4<Float>] = [[-1, -1, 0, 1], [1, -1, 0, 1], [-1, 1, 0, 1], [1, 1, 0, 1]]
-    static let scale = head + """
-        struct Arguments { const device float* from; device float* to; float factor; };
-        kernel void scale(uint3 at [[thread_position_in_grid]], constant Arguments& a [[buffer(0)]]) { a.to[at.x] = a.from[at.x] * a.factor + 1; }
-        """
+    static let scale = Shader.kernel("scale") { p in
+        let from = p.reads(float.self), to = p.writes(float.self), factor = p.value(float.self)
+        to[p.own] = from[p.index] * factor + 1
+    }
 
-    @Test("Draws what arrays and textures say")
-    func draw() throws {
-        guard let gpu = try? MetalDevice() else { return }
-        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(source: Self.source, vertex: "corner", fragment: "color", target: .rgba8))
+    @Test("Draws what arrays and textures say", arguments: ways)
+    func draw(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(vertex: Self.corner, fragment: Self.color, target: .rgba8))
         let picture = try gpu.makeTexture(width: 4, height: 2, format: .r8), target = try gpu.makeTexture(width: 4, height: 2, format: .rgba8)
         let light: [UInt8] = [255, 0, 255, 0, 0, 255, 0, 255]
         try gpu.write(light.span, bytesPerRow: 4, to: picture, x: 0, y: 0, width: 4, height: 2)
@@ -62,10 +72,10 @@ struct MetalTests {
         #expect(gpu.lastDuration > 0)
     }
 
-    @Test("Each sees what those before it have written, and results can be awaited")
-    func compute() async throws {
-        guard let gpu = try? MetalDevice() else { return }
-        let kernel = try gpu.makeKernel(source: Self.scale, function: "scale")
+    @Test("Each sees what those before it have written, and results can be awaited", arguments: ways)
+    func compute(_ metal4: Bool) async throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        let kernel = try gpu.makeKernel(Self.scale)
         let numbers = (0..<100_003).map(Float.init), a = try gpu.makeArray(numbers.span), b = try gpu.makeArray(of: Float.self, count: numbers.count)
         for _ in 0..<20 {
             try gpu.write(numbers.span, to: a)
@@ -82,10 +92,10 @@ struct MetalTests {
         #expect(try gpu.values(of: b[2..<3]) == [5.5])
     }
 
-    @Test("Jobs at the same time, copies, and numbers that the GPU finds")
-    func together() throws {
-        guard let gpu = try? MetalDevice() else { return }
-        let kernel = try gpu.makeKernel(source: Self.scale, function: "scale"), n = 64
+    @Test("Jobs at the same time, copies, and numbers that the GPU finds", arguments: ways)
+    func together(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        let kernel = try gpu.makeKernel(Self.scale), n = 64
         let from = try gpu.makeArray([Float](repeating: 1, count: n).span), to = try gpu.makeArray(of: Float.self, count: n * 50), last = try gpu.makeArray(of: Float.self, count: n * 50)
         let groups = try gpu.makeArray(([1, 1, 1] as [UInt32]).span)
         let ticket = try gpu.submit { c throws(GPUError) in
@@ -99,10 +109,10 @@ struct MetalTests {
         #expect((changed..<all.count).allSatisfy { all[$0] == Float($0 / n + 1) })
     }
 
-    @Test("Temporary memory isn't used again too early, and what is released stays as long as it is needed")
-    func lifetimes() throws {
-        guard let gpu = try? MetalDevice() else { return }
-        let kernel = try gpu.makeKernel(source: Self.scale, function: "scale"), n = 50_000
+    @Test("Temporary memory isn't used again too early, and what is released stays as long as it is needed", arguments: ways)
+    func lifetimes(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        let kernel = try gpu.makeKernel(Self.scale), n = 50_000
         var results: [GPUArray<Float>] = []
         for i in 0..<60 {
             let values = [Float](repeating: Float(i), count: n), from = try gpu.temporary(values.span), other = try gpu.makeArray(values.span), to = try gpu.makeArray(of: Float.self, count: n * 2)
@@ -121,14 +131,11 @@ struct MetalTests {
         }
     }
 
-    @Test("Passes read what others have drawn, and kernels write into textures")
-    func passes() throws {
-        guard let gpu = try? MetalDevice(), gpu.device.supportsFamily(.apple6) else { return }
-        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(source: Self.source, vertex: "corner", fragment: "color", target: .rgba8))
-        let fill = try gpu.makeKernel(source: Self.head + """
-            struct Arguments { texture2d<float, access::write> to; float light; };
-            kernel void fill(uint3 at [[thread_position_in_grid]], constant Arguments& a [[buffer(0)]]) { a.to.write(float4(a.light, 0, 0, 1), at.xy); }
-            """, function: "fill")
+    @Test("Passes read what others have drawn, and kernels write into textures", arguments: ways)
+    func passes(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(vertex: Self.corner, fragment: Self.color, target: .rgba8))
+        let fill = try gpu.makeKernel(.kernel("fill") { p in let to = p.canvas(of: Float.self), light = p.value(float.self); to[p.own] = float4(light, 0, 0, 1) })
         let size = 64, first = try gpu.makeTexture(width: size, height: size, format: .rgba8, isWritable: true), second = try gpu.makeTexture(width: size, height: size, format: .rgba8), third = try gpu.makeTexture(width: size, height: size, format: .rgba8)
         for _ in 0..<30 {
             let corners = try gpu.temporary(Self.corners.span)
@@ -147,22 +154,23 @@ struct MetalTests {
         }
     }
 
-    @Test("Refuses what is wrong, and says why")
-    func mistakes() throws {
-        guard let gpu = try? MetalDevice() else { return }
+    @Test("Refuses what is wrong, and says why", arguments: ways)
+    func mistakes(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
         let array = try gpu.makeArray(of: UInt8.self, count: 16), bytes = [UInt8](repeating: 0, count: 17), texture = try gpu.makeTexture(width: 2, height: 2, format: .r8)
         #expect(throws: GPUError.badHandle) { try gpu.write(bytes.span, to: array) }
         #expect(throws: GPUError.badHandle) { try gpu.write(bytes.span, bytesPerRow: 2, to: texture, x: 1, y: 0, width: 2, height: 2) }
-        #expect(throws: GPUError.badShader("There is no function nothing. There are: color, corner.")) { try gpu.makePipeline(GPUPipelineDescriptor(source: Self.source, vertex: "corner", fragment: "nothing")) }
-        #expect(throws: GPUError.self) { try gpu.makeKernel(source: "kernel void f() { nonsense }", function: "f") }
+        // The shaders of a pipeline have to want the same.
+        #expect(throws: GPUError.self) { try gpu.makePipeline(GPUPipelineDescriptor(vertex: Self.corner, fragment: .fragment("other") { $0.value(float4.self) })) }
         gpu.release(texture)
         #expect(throws: GPUError.badHandle) { try gpu.pixels(of: texture) }
         #expect(try gpu.makeTexture(width: 1, height: 1, format: .r8) != texture)
 
-        let kernel = try gpu.makeKernel(source: Self.scale, function: "scale"), floats = try gpu.makeArray(of: Float.self, count: 4), pairs = try gpu.makeArray(of: SIMD2<Float>.self, count: 4)
+        let kernel = try gpu.makeKernel(Self.scale), floats = try gpu.makeArray(of: Float.self, count: 4), pairs = try gpu.makeArray(of: SIMD2<Float>.self, count: 4)
         for wrong in [GPUArguments(floats, floats), GPUArguments(floats, floats, UInt32(1)), GPUArguments(floats, pairs, Float(1)), GPUArguments(floats, Float(1), floats)] {
-            #expect(throws: GPUError.badArguments("a: from to factor ")) { try gpu.submit { c throws(GPUError) in try c.run(GPUJob(kernel, count: 1, wrong)) } }
+            #expect(throws: GPUError.badArguments("The shader wants an array of Float, an array of Float to write to, Float.")) { try gpu.submit { c throws(GPUError) in try c.run(GPUJob(kernel, count: 1, wrong)) } }
         }
+        #expect(throws: GPUError.badArguments("5 threads write 1 values each into an array of 4.")) { try gpu.submit { c throws(GPUError) in try c.run(GPUJob(kernel, count: 5, GPUArguments(floats, floats, Float(1)))) } }
         // It works on afterwards.
         try gpu.wait(for: gpu.submit { c throws(GPUError) in try c.run(GPUJob(kernel, count: 4, GPUArguments(floats, floats, Float(1)))) })
         #expect(try gpu.values(of: floats) == [1, 1, 1, 1])
@@ -170,10 +178,10 @@ struct MetalTests {
 
     @Test("Running totals are those of a loop", arguments: [1, 4, 5, 1023, 1024, 1025, 100_000, 1_048_577])
     func scan(n: Int) throws {
-        guard let gpu = try? MetalDevice() else { return }
+        let gpu = try MetalDevice()
         let values = (0..<n).map { UInt32($0 &* 7919 % 9) }, input = try gpu.makeArray(values.span), output = try gpu.makeArray(of: UInt32.self, count: n)
         // The last one that isn't 0: here the order counts.
-        let last = GPUMonoid("uint", identity: "0", combine: "return b != 0 ? b : a;"), sum = try GPUScanPipeline(device: gpu, monoid: .sumUInt32), latest = try GPUScanPipeline(device: gpu, monoid: last)
+        let last = GPUMonoid<uint>(identity: 0) { select($1 != 0, $1, $0) }, sum = try GPUScanPipeline(device: gpu, monoid: GPUMonoid<uint>.sum), latest = try GPUScanPipeline(device: gpu, monoid: last)
         for exclusive in [true, false] {
             func totals(_ f: (UInt32, UInt32) -> UInt32) -> [UInt32] { var t: UInt32 = 0; return values.map { let before = t; t = f(t, $0); return exclusive ? before : t } }
             try sum.scan(input: input, output: output, count: n, exclusive: exclusive)
@@ -188,7 +196,7 @@ struct MetalTests {
     }
     @Test("Products of matrices are right", arguments: [[1, 1, 1], [5, 9, 3], [65, 97, 51], [128, 32, 200]])
     func multiply(size: [Int]) throws {
-        guard let gpu = try? MetalDevice() else { return }
+        let gpu = try MetalDevice()
         let (rows, inner, columns) = (size[0], size[1], size[2])
         let a = (0..<rows * inner).map { Float($0 * 7919 % 17) - 8 }, b = (0..<inner * columns).map { Float($0 * 104_729 % 13) - 6 }
         var c = [Float](repeating: 1, count: rows * columns)
@@ -198,10 +206,10 @@ struct MetalTests {
         try gpu.wait(for: m.submitMultiply(a: gpu.makeArray(a.span), b: gpu.makeArray(b.span), c: out, rows: rows - first, inner: inner, columns: columns, rowOffset: first, accumulate: true))
         #expect(try gpu.values(of: out) == c)
     }
-    @Test("What is released while it is taken down stays until it is done")
-    func releaseEarly() throws {
-        guard let gpu = try? MetalDevice() else { return }
-        let kernel = try gpu.makeKernel(source: Self.scale, function: "scale"), n = 50_000, from = try gpu.makeArray([Float](repeating: 1, count: n).span)
+    @Test("What is released while it is taken down stays until it is done", arguments: ways)
+    func releaseEarly(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        let kernel = try gpu.makeKernel(Self.scale), n = 50_000, from = try gpu.makeArray([Float](repeating: 1, count: n).span)
         var outs: [GPUArray<Float>] = []
         try gpu.wait(for: gpu.submit { c throws(GPUError) in
             for i in 0..<20 {
@@ -213,6 +221,65 @@ struct MetalTests {
             }
         })
         for (i, o) in outs.enumerated() { #expect(try gpu.values(of: o).allSatisfy { $0 == Float(i + 1) * 2 + 1 }) }
+    }
+
+    static let far = Shader.kernel("far") { p in let from = p.reads(float.self), to = p.shares(float.self), by = p.value(uint.self); to[p.index + by] = from[p.index + by] + 1 }
+    @Test("An index that there isn't leads nowhere", arguments: ways)
+    func indices(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        let quiet = try gpu.makeKernel(Self.far)
+        let all = try gpu.makeArray(([1, 2, 3, 4, 5, 6] as [Float]).span), from = all[..<2], to = all[3..<5]
+        try gpu.wait(for: gpu.submit { c throws(GPUError) in try c.run(GPUJob(quiet, count: 2, GPUArguments(from, to, UInt32(1000)))) })
+        #expect(try gpu.values(of: all) == [1, 2, 3, 4, 3, 6])
+        // Arrays without values give zero, and what is written to them is gone.
+        try gpu.wait(for: gpu.submit { c throws(GPUError) in
+            try c.run(GPUJob(quiet, count: 2, GPUArguments(from, all[2..<2], UInt32(0)))); try c.run(GPUJob(quiet, count: 2, GPUArguments(all[6...], to, UInt32(0))))
+        })
+        #expect(try gpu.values(of: all) == [1, 2, 3, 1, 1, 6])
+    }
+    @Test("If a device is asked to, its shaders tell of an index that there isn't", arguments: ways)
+    func reports(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4, reportsMistakes: true), all = try gpu.makeArray(([1, 2, 3, 4, 5, 6] as [Float]).span), from = all[..<2], to = all[3..<5]
+        let strict = try gpu.makeKernel(Self.far)
+        for _ in 0..<2 {
+            #expect(throws: GPUError.badIndex("far wanted number 7 of array 1, which has 2. It gets an array of Float, an array of Float to write to, UInt32.")) {
+                try gpu.wait(for: gpu.submit { c throws(GPUError) in try c.run(GPUJob(strict, count: 1, GPUArguments(from, to, UInt32(7)))) })
+            }
+        }
+        try gpu.wait(for: gpu.submit { c throws(GPUError) in try c.run(GPUJob(strict, count: 2, GPUArguments(from, to, UInt32(0)))) })
+    }
+
+    @Test("Queues work at the same time, and wait for each other when they are told", arguments: ways)
+    func queues(_ metal4: Bool) async throws {
+        let gpu = try MetalDevice(metal4: metal4), n = 200_000
+        let slow = try gpu.makeKernel(.kernel("slow") { p in
+            let from = p.reads(uint.self), to = p.writes(uint.self)
+            @Local var x = from[p.index]
+            For(0..<2000) { _ in x = x * 1_664_525 + 1_013_904_223 }
+            to[p.own] = from[p.index] + 1 + uint(x == 12345)
+        })
+        let ones = try gpu.makeArray([UInt32](repeating: 1, count: n).span), a = try gpu.makeArray(of: UInt32.self, count: n), b = try gpu.makeArray(of: UInt32.self, count: n), c = try gpu.makeArray(of: UInt32.self, count: n)
+        try gpu.write([UInt32](repeating: 0, count: n).span, to: b)
+        let first = try gpu.submit { k throws(GPUError) in try k.run(GPUJob(slow, count: n, GPUArguments(ones, a))) }
+        // A queue that comes later can wait for what was there before it.
+        let second = try gpu.makeQueue(), third = try gpu.makeQueue()
+        let middle = try gpu.submit(on: second, after: [first]) { k throws(GPUError) in try k.run(GPUJob(slow, count: n, GPUArguments(a, b))) }
+        let last = try gpu.submit(on: third, after: [first, middle]) { k throws(GPUError) in try k.run(GPUJob(slow, count: n, GPUArguments(b, c))) }
+        // What is released stays until all of them are done.
+        for x in [a, b] { gpu.release(x) }
+        try await gpu.finish(last)
+        #expect(try gpu.values(of: c).allSatisfy { $0 == 4 })
+        #expect(gpu.behind == 0)
+        // Something short needn't wait for something long in another queue. When the GPU has much else to do it may happen nevertheless, but not always.
+        let out = try gpu.makeArray(of: UInt32.self, count: 8)
+        var overtook = false
+        for _ in 0..<20 where !overtook {
+            let long = try gpu.submit { k throws(GPUError) in for _ in 0..<40 { try k.run(slow, count: n, ones, c) } }
+            try gpu.wait(for: gpu.submit(on: second, after: []) { k throws(GPUError) in try k.run(slow, count: 8, ones, out) })
+            overtook = gpu.behind == 1
+            try gpu.wait(for: long)
+        }
+        #expect(overtook)
     }
 }
 #endif

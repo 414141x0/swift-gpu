@@ -12,16 +12,16 @@ public struct GPUArena: ~Copyable {
     public init(chunk: Int) { precondition(chunk > 0); self.chunk = chunk }
 
     /// Copies bytes to the GPU, to a place that is a multiple of 16.
-    public mutating func append(_ bytes: RawSpan, with device: some GPUDevice) throws(GPUError) -> GPUPointer<UInt8> {
+    public mutating func append(_ bytes: RawSpan, with device: some GPUDevice) throws(GPUError) -> GPUArray<UInt8> {
         let n = (bytes.byteCount &+ 15) & ~15
         if chunks.isEmpty || used &+ n > chunks[chunks.count &- 1].count {
             chunks.append(try device.makeArray(of: UInt8.self, count: max(chunk, n)))
             used = 0
         }
-        let place = chunks[chunks.count &- 1][used..<used &+ n]
+        let place = chunks[chunks.count &- 1][used..<used &+ bytes.byteCount]
         try device.write(bytes, to: place)
         used &+= n; byteCount &+= n
-        return place.pointer
+        return place
     }
     /// Forgets everything. What is drawn already is drawn with it.
     public mutating func removeAll(with device: some GPUDevice) {

@@ -9,7 +9,7 @@ struct Recorder: GPUCommands {
         func viewport(x: Float, y: Float, width: Float, height: Float) {}
     }
     var all = ""
-    mutating func run(_ job: borrowing GPUJob) { all += "\(job.kernel.id)" }
+    mutating func run(_ kernel: GPUKernel, count: GPUCount, _ arguments: borrowing GPUArguments) { all += "\(kernel.id)" }
     mutating func barrier() { all += "|" }
     mutating func concurrently(_ body: (inout Recorder) throws(GPUError) -> Void) throws(GPUError) { try body(&self) }
     mutating func draw(into targets: GPUTargets, _ body: (inout Drawing) throws(GPUError) -> Void) throws(GPUError) { all += "d"; var d = Drawing(); try body(&d) }

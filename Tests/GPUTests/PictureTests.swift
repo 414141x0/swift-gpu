@@ -1,4 +1,5 @@
 import GPU
+import Shaders
 import Testing
 #if canImport(Metal)
 import GPUMetal
@@ -6,27 +7,21 @@ import Metal
 
 @Suite("Pictures")
 struct PictureTests {
-    static let head = "#include <metal_stdlib>\nusing namespace metal;\n"
     /// A square from corner to corner, as far away as it is told.
-    static let flat = head + """
-        struct Arguments { float4 color; float4 area; float depth; };
-        struct Corner { float4 position [[position]]; };
-        vertex Corner corner(uint v [[vertex_id]], constant Arguments& a [[buffer(0)]]) { return { float4(v & 1 ? a.area.z : a.area.x, v & 2 ? a.area.w : a.area.y, a.depth, 1) }; }
-        fragment float4 color(constant Arguments& a [[buffer(0)]]) { return a.color; }
-        struct Two { float4 a [[color(0)]]; uint b [[color(1)]]; };
-        fragment Two both(constant Arguments& a [[buffer(0)]]) { return { a.color, uint(a.area.z * 7) }; }
-        """
+    struct Flat: Sendable { let color: float4, area: float4, depth: float; init(_ p: some ShaderInputs) { color = p.value(); area = p.value(); depth = p.value() } }
+    static let corner = Shader.vertex("corner") { v in let a = Flat(v); return float4(select(v.vertex & 1 != 0, a.area.z, a.area.x), select(v.vertex & 2 != 0, a.area.w, a.area.y), a.depth, 1) }
+    static let color = Shader.fragment("color") { Flat($0).color }
+    static let both = Shader.fragment("both") { p in let a = Flat(p); return Targets(a.color, uint(a.area.z * 7)) }
     static let all = SIMD4<Float>(-1, -1, 1, 1), left = SIMD4<Float>(-1, -1, 0, 1)
     static let red = SIMD4<Float>(1, 0, 0, 1), green = SIMD4<Float>(0, 1, 0, 1), blue = SIMD4<Float>(0, 0, 1, 1)
-    let gpu: MetalDevice
-    init() throws { gpu = try MetalDevice() }
 
     func arguments(_ color: SIMD4<Float>, _ area: SIMD4<Float> = all, depth: Float = 0) -> GPUArguments { GPUArguments(color, area, depth) }
     func pixel(_ all: [UInt8], _ x: Int, _ y: Int, width: Int) -> [UInt8] { Array(all[(y * width + x) * 4..<(y * width + x) * 4 + 4]) }
 
-    @Test("What is closer stays, whichever comes first", arguments: [GPUTextureDescriptor.Storage.gpuOnly, .passOnly])
-    func depth(_ storage: GPUTextureDescriptor.Storage) throws {
-        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(source: Self.flat, vertex: "corner", fragment: "color", targets: [.rgba8], depth: .depth32Float))
+    @Test("What is closer stays, whichever comes first", arguments: [GPUTextureDescriptor.Storage.gpuOnly, .passOnly], ways)
+    func depth(_ storage: GPUTextureDescriptor.Storage, _ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(vertex: Self.corner, fragment: Self.color, targets: [.rgba8], depth: .depth32Float))
         let target = try gpu.makeTexture(width: 4, height: 2, format: .rgba8)
         var d = GPUTextureDescriptor(width: 4, height: 2, format: .depth32Float)
         d.storage = storage
@@ -44,9 +39,10 @@ struct PictureTests {
         #expect(pixel(out, 0, 0, width: 4) == [255, 0, 0, 255] && pixel(out, 3, 1, width: 4) == [0, 255, 0, 255])
     }
 
-    @Test("Draws go where others have left a number")
-    func stencil() throws {
-        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(source: Self.flat, vertex: "corner", fragment: "color", targets: [.rgba8], depth: .depth32FloatStencil8))
+    @Test("Draws go where others have left a number", arguments: ways)
+    func stencil(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(vertex: Self.corner, fragment: Self.color, targets: [.rgba8], depth: .depth32FloatStencil8))
         let target = try gpu.makeTexture(width: 4, height: 2, format: .rgba8), depth = try gpu.makeTexture(width: 4, height: 2, format: .depth32FloatStencil8)
         try gpu.wait(for: gpu.submit { c throws(GPUError) in
             try c.draw(into: GPUTargets(target, clearColor: Self.blue, depth: depth)) { p throws(GPUError) in
@@ -62,9 +58,10 @@ struct PictureTests {
         #expect(pixel(out, 1, 0, width: 4) == [255, 0, 0, 255] && pixel(out, 2, 0, width: 4) == [0, 0, 255, 255])
     }
 
-    @Test("Edges between pixels are smooth with several samples")
-    func samples() throws {
-        var p = GPUPipelineDescriptor(source: Self.flat, vertex: "corner", fragment: "color", targets: [.rgba8])
+    @Test("Edges between pixels are smooth with several samples", arguments: ways)
+    func samples(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        var p = GPUPipelineDescriptor(vertex: Self.corner, fragment: Self.color, targets: [.rgba8])
         p.sampleCount = 4
         let pipeline = try gpu.makePipeline(p), target = try gpu.makeTexture(width: 4, height: 1, format: .rgba8)
         var d = GPUTextureDescriptor(width: 4, height: 1, format: .rgba8)
@@ -78,11 +75,12 @@ struct PictureTests {
         #expect(out[0] == 255 && (100...156).contains(out[4]) && out[8] == 0)
     }
 
-    @Test("One pass fills two textures, and colours come together as they are told")
-    func targets() throws {
+    @Test("One pass fills two textures, and colours come together as they are told", arguments: ways)
+    func targets(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
         let a = try gpu.makeTexture(width: 2, height: 2, format: .rgba8), b = try gpu.makeTexture(width: 2, height: 2, format: .r32UInt)
-        let both = try gpu.makePipeline(GPUPipelineDescriptor(source: Self.flat, vertex: "corner", fragment: "both", targets: [.rgba8, .r32UInt], blending: .add))
-        let dim = try gpu.makePipeline(GPUPipelineDescriptor(source: Self.flat, vertex: "corner", fragment: "color", targets: [.rgba8], blending: .multiply))
+        let both = try gpu.makePipeline(GPUPipelineDescriptor(vertex: Self.corner, fragment: Self.both, targets: [.rgba8, .r32UInt], blending: .add))
+        let dim = try gpu.makePipeline(GPUPipelineDescriptor(vertex: Self.corner, fragment: Self.color, targets: [.rgba8], blending: .multiply))
         try gpu.wait(for: gpu.submit { c throws(GPUError) in
             try c.draw(into: GPUTargets(colors: [.init(a, clear: Self.blue), .init(b, clear: .zero)])) { p throws(GPUError) in try p.draw(GPUDraw(both, instanceCount: 1, arguments(Self.red))) }
             try c.draw(into: a, clearColor: nil) { p throws(GPUError) in try p.draw(GPUDraw(dim, instanceCount: 1, arguments([1, 1, 0, 1]))) }
@@ -91,17 +89,13 @@ struct PictureTests {
         #expect(try gpu.pixels(of: b) == Array(repeating: [7, 0, 0, 0], count: 4).flatMap { $0 })
     }
 
-    @Test("Corners by number, the side one sees, and a part of the picture")
-    func indices() throws {
-        let source = Self.head + """
-            struct Arguments { const device float2* corners; };
-            struct Corner { float4 position [[position]]; };
-            vertex Corner corner(uint v [[vertex_id]], constant Arguments& a [[buffer(0)]]) { return { float4(a.corners[v], 0, 1) }; }
-            fragment float4 color() { return 1; }
-            """
-        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(source: source, vertex: "corner", fragment: "color", target: .r8))
+    @Test("Corners by number, the side one sees, and a part of the picture", arguments: ways)
+    func indices(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        let corner = Shader.vertex("corner") { v in float4(v.reads(float2.self)[v.vertex], float2(0, 1)) }, white = Shader.fragment("white") { _ in float4(1) }
+        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(vertex: corner, fragment: white, target: .r8))
         let corners: [SIMD2<Float>] = [[-1, -1], [-1, 1], [1, 1], [1, -1]], round: [UInt16] = [9, 0, 1, 2, 0, 2, 3], other: [UInt32] = [0, 2, 1, 0, 3, 2]
-        let a = GPUArguments(try gpu.temporary(corners.span)), small = try gpu.makeArray(round.span), large = try gpu.makeArray(other.span)
+        let a = GPUArguments(try gpu.makeArray(corners.span)), small = try gpu.makeArray(round.span), large = try gpu.makeArray(other.span)
         let found = try gpu.makeArray(([3, 1, 3, 0, 0] as [UInt32]).span)
         func count(_ indices: GPUDraw.Indices, _ culling: GPUDraw.Culling, found: GPUArray<UInt32>? = nil, isHalf: Bool = false) throws -> Int {
             let target = try gpu.makeTexture(width: 8, height: 8, format: .r8)
@@ -124,15 +118,14 @@ struct PictureTests {
         #expect((28...36).contains(try count(.large(large), .none, found: found)))
     }
 
-    @Test("Smaller levels, layers and samplers")
-    func levels() throws {
-        let source = Self.head + """
-            struct Picture { texture2d_array<float> texture; };
-            struct Arguments { const device Picture* pictures; sampler smooth; device float4* out; };
-            kernel void look(uint3 at [[thread_position_in_grid]], constant Arguments& a [[buffer(0)]]) {
-                a.out[at.x] = a.pictures[at.x >> 1].texture.sample(a.smooth, float2(0.5), at.x & 1, level(1));
-            }
-            """
+    @Test("Smaller levels, layers and samplers", arguments: ways)
+    func levels(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        let look = Shader.kernel("look") { p in
+            let first = p.textureLayers(of: Float.self), second = p.textureLayers(of: Float.self), smooth = p.sampler(), out = p.writes(float4.self)
+            let a = first.sample(float2(0.5), layer: p.index & 1, smooth, level: 1), b = second.sample(float2(0.5), layer: p.index & 1, smooth, level: 1)
+            out[p.own] = select(p.index < 2, a, b)
+        }
         var d = GPUTextureDescriptor(width: 4, height: 4, format: .rgba8)
         #expect(d.allLevels == 3)
         d.shape = .layers(2); d.levels = d.allLevels; d.storage = .gpuOnly
@@ -142,14 +135,13 @@ struct PictureTests {
         let half: [UInt8] = (0..<64).map { ($0 / 4) % 4 < 2 ? 0 : 255 }
         try gpu.write(half.span, to: from)
         let light = try gpu.makeArray([UInt8](repeating: 255, count: 64).span)
-        let pictures = try gpu.makeArray([first.address, second.address].span)
         let smooth = try gpu.makeSampler(GPUSamplerDescriptor(.linear))
         #expect(try gpu.makeSampler(GPUSamplerDescriptor(.linear)) == smooth && gpu.makeSampler(GPUSamplerDescriptor(.nearest)) != smooth)
-        let kernel = try gpu.makeKernel(source: source, function: "look")
+        let kernel = try gpu.makeKernel(look)
         try gpu.wait(for: gpu.submit { c throws(GPUError) in
             for (t, l, a) in [(first, 0, from), (first, 1, light), (second, 0, light), (second, 1, from)] { try c.copy(a, bytesPerRow: 16, to: t, level: 0, layer: l) }
             try c.makeLevels(of: first); try c.makeLevels(of: second)
-            try c.run(GPUJob(kernel, count: 4, GPUArguments(pictures, smooth, out)))
+            try c.run(GPUJob(kernel, count: 4, GPUArguments(first, second, smooth, out)))
             try c.copy(first, level: 1, layer: 0, to: back, bytesPerRow: 8)
         })
         var values = [Float]()
@@ -162,28 +154,21 @@ struct PictureTests {
         #expect(throws: GPUError.badHandle) { try gpu.pixels(of: first) }
     }
 
-    @Test("Meshes make their own triangles, and constants are known when shaders are compiled")
-    func meshes() throws {
-        guard gpu.device.supportsFamily(.apple7) else { return }
-        let source = Self.head + """
-            constant float brightness [[function_constant(0)]];
-            constant bool isWhole [[function_constant(1)]];
-            struct Arguments { float2 size; };
-            struct Corner { float4 position [[position]]; };
-            struct Empty {};
-            using Square = mesh<Corner, Empty, 4, 2, topology::triangle>;
-            [[mesh]] void squares(Square out, uint at [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]], constant Arguments& a [[buffer(0)]]) {
-                float left = -1 + a.size.x * group;
-                if (at < 4) out.set_vertex(at, { float4(at & 1 ? left + a.size.x : left, at & 2 ? 1 : -1, 0, 1) });
-                if (at < 6) out.set_index(at, at < 3 ? at : 6 - at);
-                if (at == 0) out.set_primitive_count(isWhole ? 2 : 1);
-            }
-            fragment float4 color() { return brightness; }
-            """
+    /// A square of two triangles, one unit of `width` wide.
+    static func square(_ out: Mesh<Nothing, Nothing>, _ at: uint, left: float, width: float, triangles: uint = 2) {
+        If(at < 4) { out.setCorner(at, at: float4(select(at & 1 != 0, left + width, left), select(at & 2 != 0, float(1), -1), 0, 1)) }
+        If(at < 6) { out.setIndex(at, select(at < 3, at, 6 - at)) }
+        If(at == 0) { out.setTriangleCount(triangles) }
+    }
+    @Test("Meshes make their own triangles, and what Swift knows is a part of the shader", arguments: ways)
+    func meshes(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
         for (light, isWhole) in [(Float(1), true), (0.6, false)] {
-            var d = GPUPipelineDescriptor(source: source, mesh: .init("squares", threads: 6), fragment: "color", targets: [.r8])
-            d.constants = [.float(light), .bool(isWhole)]
-            let pipeline = try gpu.makePipeline(d), target = try gpu.makeTexture(width: 8, height: 8, format: .r8)
+            let squares = Shader.mesh("squares", group: 6, corners: 4, triangles: 2, of: Nothing.self) { p, out in
+                let width = p.value(float2.self).x
+                Self.square(out, p.indexInGroup, left: width * float(p.group.x) - 1, width: width, triangles: isWhole ? 2 : 1)
+            }
+            let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(mesh: squares, fragment: .fragment("color") { _ in float(light) }, targets: [.r8])), target = try gpu.makeTexture(width: 8, height: 8, format: .r8)
             // Three of four squares, as many as an array on the GPU says.
             let count = try gpu.makeArray(([3, 1, 1] as [UInt32]).span)
             let out = try gpu.render([GPUDraw(pipeline, count: .found(count), GPUArguments(SIMD2<Float>(0.5, 0)))], to: target, clearColor: .zero)
@@ -193,30 +178,17 @@ struct PictureTests {
         }
     }
 
-    @Test("Meshes wait for the kernel that says where they are")
-    func meshesAfterKernels() throws {
-        guard gpu.device.supportsFamily(.apple7) else { return }
-        let source = Self.head + """
-            struct Move { device float* to; float place; };
-            kernel void place(uint3 at [[thread_position_in_grid]], constant Move& a [[buffer(0)]]) {
-                float x = a.place;
-                for (uint i = 0; i < 20000; i++) x = fract(x * 1.37f + 0.1f);      // so that the mesh can overtake it
-                a.to[at.x] = a.place + (x == 0.123f ? 1 : 0);
-            }
-            struct Arguments { const device float* lefts; };
-            struct Corner { float4 position [[position]]; };
-            struct Empty {};
-            using Square = mesh<Corner, Empty, 4, 2, topology::triangle>;
-            [[mesh]] void squares(Square out, uint at [[thread_index_in_threadgroup]], constant Arguments& a [[buffer(0)]]) {
-                float left = a.lefts[4095];
-                if (at < 4) out.set_vertex(at, { float4(at & 1 ? left + 1 : left, at & 2 ? 1 : -1, 0, 1) });
-                if (at < 6) out.set_index(at, at < 3 ? at : 6 - at);
-                if (at == 0) out.set_primitive_count(2);
-            }
-            fragment float4 color() { return 1; }
-            """
-        let place = try gpu.makeKernel(source: source, function: "place")
-        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(source: source, mesh: .init("squares", threads: 6), fragment: "color", targets: [.r8]))
+    @Test("Meshes wait for the kernel that says where they are", arguments: ways)
+    func meshesAfterKernels(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
+        let place = try gpu.makeKernel(.kernel("place") { p in
+            let to = p.writes(float.self), place = p.value(float.self)
+            @Local var x = place
+            For(0..<20_000) { _ in x = fract(x * 1.37 + 0.1) }      // so that the mesh can overtake it
+            to[p.own] = place + float(x == 0.123)
+        })
+        let squares = Shader.mesh("squares", group: 6, corners: 4, triangles: 2, of: Nothing.self) { p, out in Self.square(out, p.indexInGroup, left: p.reads(float.self)[4095], width: 1) }
+        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(mesh: squares, fragment: .fragment("color") { _ in float(1) }, targets: [.r8]))
         let target = try gpu.makeTexture(width: 8, height: 1, format: .r8), lefts = try gpu.makeArray(of: Float.self, count: 4096)
         for round in 0..<20 {
             let isLeft = round % 2 == 0
@@ -228,14 +200,14 @@ struct PictureTests {
         }
     }
 
-    @Test("Refuses what doesn't fit together")
-    func refusals() throws {
+    @Test("Refuses what doesn't fit together", arguments: ways)
+    func refusals(_ metal4: Bool) throws {
+        let gpu = try MetalDevice(metal4: metal4)
         let target = try gpu.makeTexture(width: 2, height: 2, format: .rgba8)
-        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(source: Self.flat, vertex: "corner", fragment: "color", target: .rgba8))
+        let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(vertex: Self.corner, fragment: Self.color, target: .rgba8))
         var draw = GPUDraw(pipeline, instanceCount: 1, arguments(Self.red))
         draw.depth = .closest
         #expect(throws: GPUError.badArguments("The pass has no texture for depth.")) { try gpu.submit([GPUPass(target: target, draws: [draw])]) }
-        #expect(throws: GPUError.self) { try gpu.makePipeline(GPUPipelineDescriptor(source: Self.flat, vertex: "corner", fragment: "colour", target: .rgba8)) }
         // The device still works afterwards.
         #expect(try gpu.render([GPUDraw(pipeline, instanceCount: 1, arguments(Self.red))], to: target, clearColor: .zero)[0] == 255)
     }
@@ -243,22 +215,15 @@ struct PictureTests {
 
 @Suite("Ownership")
 struct OwnershipTests {
-    static let source = PictureTests.head + """
-        struct Step { const device uint* from; device uint* to; uint add; };
-        kernel void step(uint3 at [[thread_position_in_grid]], constant Step& a [[buffer(0)]]) {
-            uint x = a.from[at.x];
-            for (uint i = 0; i < 200; i++) x = x * 1664525u + 1013904223u;      // so that others can overtake it
-            a.to[at.x] = a.from[at.x] + a.add + (x == 12345u ? 1 : 0);
-        }
-        struct Sum { const device uint* a; const device uint* b; device uint* to; };
-        kernel void sum(uint3 at [[thread_position_in_grid]], constant Sum& s [[buffer(0)]]) { s.to[at.x] = s.a[at.x] + s.b[at.x]; }
-        struct Count { device uint* to; };
-        kernel void count(uint3 at [[thread_position_in_grid]], constant Count& s [[buffer(0)]]) { s.to[at.x] = at.x == 0 ? 2 : 1; }
-        struct Loose { device uint* from; device uint* to; uint add; };
-        kernel void loose(uint3 at [[thread_position_in_grid]], constant Loose& a [[buffer(0)]]) { a.to[at.x] = a.from[at.x] + a.add; }
-        """
+    static let step = Shader.kernel("step") { p in
+        let from = p.reads(uint.self), to = p.writes(uint.self), add = p.value(uint.self)
+        @Local var x = from[p.index]
+        For(0..<200) { _ in x = x * 1_664_525 + 1_013_904_223 }      // so that others can overtake it
+        to[p.own] = from[p.index] + add + uint(x == 12345)
+    }
+    static let sum = Shader.kernel("sum") { p in let a = p.reads(uint.self), b = p.reads(uint.self), to = p.writes(uint.self); to[p.own] = a[p.index] + b[p.index] }
     let gpu: MetalDevice, step: GPUKernel, sum: GPUKernel
-    init() throws { gpu = try MetalDevice(); step = try gpu.makeKernel(source: Self.source, function: "step"); sum = try gpu.makeKernel(source: Self.source, function: "sum") }
+    init() throws { gpu = try MetalDevice(); step = try gpu.makeKernel(Self.step); sum = try gpu.makeKernel(Self.sum) }
 
     @Test("The order follows from what is read and written")
     func order() async throws {
@@ -279,7 +244,7 @@ struct OwnershipTests {
     }
     @Test("Parts of one array at the same time, and jobs as large as those before them say")
     func parts() throws {
-        let n = 1000, count = try gpu.makeKernel(source: Self.source, function: "count")
+        let n = 1000, count = try gpu.makeKernel(.kernel("count") { p in let to = p.writes(uint.self); to[p.own] = select(p.index == 0, 2, 1) })
         let ones = try GPUUniqueArray([UInt32](repeating: 1, count: n).span, on: gpu)
         var out = try GPUUniqueArray([UInt32](repeating: 0, count: n).span, on: gpu), groups = try GPUUniqueArray([UInt32](repeating: 0, count: 3).span, on: gpu)
         try gpu.performAndWait { work throws(GPUError) in
@@ -289,12 +254,12 @@ struct OwnershipTests {
             try work.run(step, count: .found(groups.array)) { $0.reads(ones); $0.writes(&out, 500...); $0.value(UInt32(9)) }
         }
         let all = try out.values()
-        #expect((0..<4).allSatisfy { i in all[i * 100..<(i + 1) * 100].allSatisfy { $0 == UInt32(i + 1) } })
+        for i in 0..<4 { let part = all[i * 100..<i * 100 + 100], right = UInt32(i + 1); #expect(part.allSatisfy { $0 == right }) }
         #expect(all[400..<500].allSatisfy { $0 == 0 } && all[500] == 10 && all[999] == 0)
     }
     @Test("A shader can't write to what it was only given to read")
     func lending() throws {
-        let loose = try gpu.makeKernel(source: Self.source, function: "loose")
+        let loose = try gpu.makeKernel(.kernel("loose") { p in let from = p.shares(uint.self), to = p.writes(uint.self), add = p.value(uint.self); to[p.own] = from[p.index] + add })
         let a = try GPUUniqueArray([UInt32](repeating: 1, count: 4).span, on: gpu)
         var b = try GPUUniqueArray<UInt32, _>(count: 4, on: gpu)
         #expect(throws: GPUError.self) { try gpu.performAndWait { work throws(GPUError) in try work.run(loose, count: 4) { $0.reads(a); $0.writes(&b); $0.value(UInt32(1)) } } }

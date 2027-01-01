@@ -79,7 +79,6 @@ public struct GPUSampler: Hashable, BitwiseCopyable, Sendable {
     /// Devices make them.
     @inlinable public init(address: UInt64) { self.address = address }
 }
-extension GPUSampler: GPUValue { @inlinable public func append(to a: inout GPUArguments) { address.append(to: &a) } }
 
 public enum GPUCompare: UInt8, BitwiseCopyable, Sendable { case never, less, equal, lessOrEqual, greater, notEqual, greaterOrEqual, always }
 

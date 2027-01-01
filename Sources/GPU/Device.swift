@@ -1,6 +1,7 @@
 // GPU/Device.swift
 // What every GPU can do.
 
+public import Shaders
 import _Concurrency
 
 /// A GPU.
@@ -18,8 +19,7 @@ public protocol GPUDevice: AnyObject {
     /// Copies bytes out of an array. Wait for what writes them first.
     func read(_ array: GPUArray<UInt8>, into bytes: inout MutableRawSpan) throws(GPUError)
     /// Copies bytes to the GPU for what is submitted next. Nobody has to give them back: the memory is used again when the GPU is done with it.
-    /// - Returns: A place that is a multiple of 16.
-    func temporary(_ bytes: RawSpan) throws(GPUError) -> GPUPointer<UInt8>
+    func temporary(_ bytes: RawSpan) throws(GPUError) -> GPUArray<UInt8>
     /// Reads or changes values where they are, without a copy. The GPU must not be working with them.
     func withContents<T: ConvertibleFromBytes & ConvertibleToBytes, Result>(of array: GPUArray<T>, _ body: (inout MutableSpan<T>) -> Result) throws(GPUError) -> Result
     /// Gives an array back, or all that it is a part of. If the GPU still works with it, this happens as soon as it doesn't.
@@ -40,17 +40,16 @@ public protocol GPUDevice: AnyObject {
     // MARK: Shaders
 
     func makePipeline(_ descriptor: GPUPipelineDescriptor) throws(GPUError) -> GPUPipeline
-    /// - Parameters:
-    ///   - source: In the language of the device.
-    ///   - function: The name of a function in it that computes.
-    ///   - constants: What is known when the shader is compiled, so that it needn't ask for it each time. The first is number 0.
-    func makeKernel(source: String, function: String, constants: [GPUConstant]) throws(GPUError) -> GPUKernel
+    func makeKernel(_ shader: Shader) throws(GPUError) -> GPUKernel
 
     // MARK: Work
 
-    /// Records work, hands it over and returns at once. It runs after everything submitted before, and sees all that it has written.
+    /// Another queue, for work that needn't wait for what is in the others. There can be eight. They aren't given back.
+    func makeQueue() throws(GPUError) -> GPUQueue
+    /// Records work, hands it over and returns at once. It runs after everything that was submitted to the same queue before, and sees all that it has written.
+    /// - Parameter after: What it waits for in other queues. Nobody else makes sure that their results are there.
     @discardableResult
-    func submit(_ record: (inout Commands) throws(GPUError) -> Void) throws(GPUError) -> GPUTicket
+    func submit(on queue: GPUQueue, after: [GPUTicket], _ record: (inout Commands) throws(GPUError) -> Void) throws(GPUError) -> GPUTicket
     /// Blocks the thread until the GPU gets there.
     func wait(for ticket: GPUTicket) throws(GPUError)
     /// Blocks the thread until the GPU has nothing left to do. If something went wrong, those who wait for it are still told.
@@ -67,15 +66,16 @@ public protocol GPUDevice: AnyObject {
 ///
 ///     try gpu.submit { c throws(GPUError) in
 ///         try c.concurrently { c throws(GPUError) in
-///             try c.run(GPUJob(blur, count: n, GPUArguments(red)))       // these two at the same time
-///             try c.run(GPUJob(blur, count: n, GPUArguments(green)))
+///             try c.run(blur, count: n, red)       // these two at the same time
+///             try c.run(blur, count: n, green)
 ///         }
-///         try c.run(GPUJob(mix, count: n, GPUArguments(red, green)))      // and this one afterwards
+///         try c.run(mix, count: n, red, green)      // and this one afterwards
 ///     }
 public protocol GPUCommands {
     associatedtype Drawing: GPUDrawing
 
-    mutating func run(_ job: borrowing GPUJob) throws(GPUError)
+    /// Runs a shader as often as `count` says.
+    mutating func run(_ kernel: GPUKernel, count: GPUCount, _ arguments: borrowing GPUArguments) throws(GPUError)
     /// Jobs that don't need each other's results. The GPU does as many at a time as it can.
     mutating func concurrently(_ body: (inout Self) throws(GPUError) -> Void) throws(GPUError)
     /// What comes after this sees what was written before it. Only needed inside of `concurrently`.
@@ -102,6 +102,18 @@ public protocol GPUDrawing {
 }
 
 extension GPUCommands {
+    @inlinable public mutating func run(_ job: borrowing GPUJob) throws(GPUError) { try run(job.kernel, count: job.count, job.arguments) }
+    /// Runs a shader `count` times with up to eight arguments.
+    @inlinable public mutating func run<A: GPUValue, B: GPUValue, C: GPUValue, D: GPUValue, E: GPUValue, F: GPUValue, G: GPUValue, H: GPUValue>(
+        _ kernel: GPUKernel, count: Int,
+        _ a: A, _ b: B = GPUNothing(), _ c: C = GPUNothing(), _ d: D = GPUNothing(), _ e: E = GPUNothing(), _ f: F = GPUNothing(), _ g: G = GPUNothing(), _ h: H = GPUNothing()
+    ) throws(GPUError) { try run(kernel, count: .exactly(SIMD3(count, 1, 1)), GPUArguments(a, b, c, d, e, f, g, h)) }
+    /// Runs a shader for every place of a grid.
+    @inlinable public mutating func run<A: GPUValue, B: GPUValue, C: GPUValue, D: GPUValue, E: GPUValue, F: GPUValue, G: GPUValue, H: GPUValue>(
+        _ kernel: GPUKernel, width: Int, height: Int,
+        _ a: A, _ b: B = GPUNothing(), _ c: C = GPUNothing(), _ d: D = GPUNothing(), _ e: E = GPUNothing(), _ f: F = GPUNothing(), _ g: G = GPUNothing(), _ h: H = GPUNothing()
+    ) throws(GPUError) { try run(kernel, count: .exactly(SIMD3(width, height, 1)), GPUArguments(a, b, c, d, e, f, g, h)) }
+
     /// Draws into a texture.
     /// - Parameter clearColor: What the texture is filled with first. `nil` keeps what is there.
     @inlinable public mutating func draw(into target: GPUTexture, clearColor: SIMD4<Float>?, _ body: (inout Drawing) throws(GPUError) -> Void) throws(GPUError) {
@@ -127,7 +139,7 @@ extension GPUDevice {
     /// Copies values to the start of an array.
     @inlinable public func write<T: ConvertibleToBytes>(_ values: Span<T>, to array: GPUArray<T>) throws(GPUError) { try write(values.bytes, to: array.bound(to: UInt8.self)) }
     /// Copies values for what is submitted next. Nobody has to give them back.
-    @inlinable public func temporary<T: ConvertibleToBytes>(_ values: Span<T>) throws(GPUError) -> GPUPointer<T> { try temporary(values.bytes).bound(to: T.self) }
+    @inlinable public func temporary<T: ConvertibleToBytes>(_ values: Span<T>) throws(GPUError) -> GPUArray<T> { try temporary(values.bytes).bound(to: T.self) }
     /// Everything in an array. Wait for what writes it first.
     @inlinable public func values<T: ConvertibleFromBytes & ConvertibleToBytes>(of array: GPUArray<T>, repeating zero: T) throws(GPUError) -> [T] {
         var all = [T](repeating: zero, count: array.count)
@@ -146,12 +158,11 @@ extension GPUDevice {
         try makeTexture(GPUTextureDescriptor(width: width, height: height, format: format, isWritable: isWritable))
     }
 
-    // MARK: Shaders
-
-    @inlinable public func makeKernel(source: String, function: String) throws(GPUError) -> GPUKernel { try makeKernel(source: source, function: function, constants: []) }
-
     // MARK: Work
 
+    /// Records work, hands it over and returns at once. It runs after everything that was submitted this way before, and sees all that it has written.
+    @discardableResult
+    @inlinable public func submit(_ record: (inout Commands) throws(GPUError) -> Void) throws(GPUError) -> GPUTicket { try submit(on: .first, after: [], record) }
     /// Passes in this order.
     @discardableResult
     public func submit(_ passes: [GPUPass]) throws(GPUError) -> GPUTicket { try submit { c throws(GPUError) in for p in passes { try c.draw(p) } } }
@@ -159,6 +170,10 @@ extension GPUDevice {
     ///
     /// A trip to the GPU and back takes about 0.15 ms, however little there is to do. Loops that take less are better done here.
     public func run(_ job: GPUJob) async throws(GPUError) { try await finish(submit { c throws(GPUError) in try c.run(job) }) }
+    @inlinable public func run<A: GPUValue, B: GPUValue, C: GPUValue, D: GPUValue, E: GPUValue, F: GPUValue, G: GPUValue, H: GPUValue>(
+        _ kernel: GPUKernel, count: Int,
+        _ a: A, _ b: B = GPUNothing(), _ c: C = GPUNothing(), _ d: D = GPUNothing(), _ e: E = GPUNothing(), _ f: F = GPUNothing(), _ g: G = GPUNothing(), _ h: H = GPUNothing()
+    ) async throws(GPUError) { try await finish(submit { k throws(GPUError) in try k.run(kernel, count: count, a, b, c, d, e, f, g, h) }) }
     /// Draws into a texture, waits for it, and returns its pixels.
     public func render(_ draws: [GPUDraw], to target: GPUTexture, clearColor: SIMD4<Float>) throws(GPUError) -> [UInt8] {
         try wait(for: submit([GPUPass(target: target, clearColor: clearColor, draws: draws)]))

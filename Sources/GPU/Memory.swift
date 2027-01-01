@@ -1,14 +1,10 @@
 // GPU/Memory.swift
 // What a GPU knows things by.
 
-/// Where values of a type are in the memory of the GPU.
-///
-/// Shaders get it as `device T *` or `constant T *`.
+/// Where values of a type are in the memory of the GPU. Shaders only get whole arrays, which know how much is in them.
 public struct GPUPointer<Pointee>: RawRepresentable, Hashable, BitwiseCopyable, Sendable {
     public var rawValue: UInt64
     @inlinable public init(rawValue: UInt64) { self.rawValue = rawValue }
-    /// Points nowhere.
-    @inlinable public static var null: Self { Self(rawValue: 0) }
 
     @inlinable public static func + (a: Self, count: Int) -> Self { Self(rawValue: a.rawValue &+ UInt64(bitPattern: Int64(count &* MemoryLayout<Pointee>.stride))) }
     /// The same place, for a shader that reads something else there.
@@ -53,23 +49,31 @@ public struct GPUTexture: Hashable, BitwiseCopyable, Sendable {
     @inlinable public static var none: Self { Self(id: .max, address: 0) }
 }
 
-/// A point in the work of the GPU. When it gets there, all that was submitted up to then is done.
-public struct GPUTicket: Comparable, Hashable, BitwiseCopyable, Sendable {
-    public let value: UInt64
-    @inlinable public init(value: UInt64) { self.value = value }
-    @inlinable public static func < (a: GPUTicket, b: GPUTicket) -> Bool { a.value < b.value }
+/// A line in which work waits for the GPU. What is in one is done in order; what is in different ones can be done at the same time.
+public struct GPUQueue: Hashable, BitwiseCopyable, Sendable {
+    public let id: UInt8
+    @inlinable public init(id: UInt8) { self.id = id }
+    /// The one that is always there.
+    @inlinable public static var first: Self { Self(id: 0) }
+}
+/// A point in the work of the GPU. When it gets there, all that was submitted to this queue up to then is done.
+public struct GPUTicket: Hashable, BitwiseCopyable, Sendable {
+    public let queue: GPUQueue, value: UInt64
+    @inlinable public init(queue: GPUQueue = .first, value: UInt64) { self.queue = queue; self.value = value }
 }
 
 public enum GPUError: Error, Equatable, Sendable {
     /// There is no GPU to work with.
     case unavailable
     case outOfMemory
-    /// The source doesn't compile, or has no function with that name. It says why.
+    /// The GPU can't do this. It says why.
     case badShader(String)
-    /// The arguments aren't what the shader has declared. It says what it wants.
+    /// The arguments aren't what the shader has asked for. It says what it wants.
     case badArguments(String)
     /// A handle that isn't of this device or was released, or a range outside of it.
     case badHandle
     /// The GPU gave up on the work.
     case failed
+    /// A shader was given an index that there isn't. Shaders only tell if the device was made for that, with `reportsMistakes: true`.
+    case badIndex(String)
 }

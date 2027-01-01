@@ -5,7 +5,8 @@
 import CMetalBytes
 import GPU
 import Metal
-import Synchronization
+import Shaders
+import Sync
 
 /// What handles stand for. A number is given out again, but never as the same handle: its upper bits count how often it was.
 struct Table<Element> {
@@ -32,123 +33,152 @@ struct Table<Element> {
     }
 }
 
-/// How far the GPU is. It tells from a thread of its own.
+/// How far the GPU is with the work of one queue. It tells from a thread of its own.
 final class Progress: Sendable {
-    private struct State { var done: UInt64 = 0, failures: [UInt64] = [], duration = 0.0, waiting: [(ticket: UInt64, task: CheckedContinuation<Void, Never>)] = [] }
-    private let state = Mutex(State())
+    private struct State { var failures: [UInt64] = [], duration = 0.0, waiting: [(ticket: UInt64, task: CheckedContinuation<Void, Never>)] = [] }
+    private let state = Mutex(State()), reached = Atomic<UInt64>(0)
 
-    var done: UInt64 { state.withLock { $0.done } }
+    var done: UInt64 { reached.load(ordering: .acquiring) }
     var duration: Double { state.withLock { $0.duration } }
     /// Whether anything up to there went wrong that nobody was told of.
     func hasFailed(_ ticket: UInt64) -> Bool { state.withLock { s in let n = s.failures.count; s.failures.removeAll { $0 <= ticket }; return s.failures.count < n } }
 
     func arrive(at ticket: UInt64, _ isFine: Bool, _ duration: Double) {
         let ready = state.withLock { s in
-            s.done = max(s.done, ticket); s.duration = duration
+            s.duration = duration
             if !isFine { s.failures.append(ticket) }
+            if ticket > done { reached.store(ticket, ordering: .releasing) }
             let all = s.waiting.filter { $0.ticket <= ticket }
             if !all.isEmpty { s.waiting.removeAll { $0.ticket <= ticket } }
             return all
         }
+        reached.wakeAll()
         for r in ready { r.task.resume() }
     }
     func wait(until ticket: UInt64) async {
         await withCheckedContinuation { task in
             let isDone = state.withLock { s in
-                if s.done >= ticket { return true }
+                if done >= ticket { return true }
                 s.waiting.append((ticket, task))
                 return false
             }
             if isDone { task.resume() }
         }
     }
+    /// The same for the whole thread.
+    func block(until ticket: UInt64) { while true { let now = done; if now >= ticket { return }; reached.wait(whileEqualTo: now) } }
 }
+
+/// A moment in the work of all queues at once.
+typealias Moment = SIMD8<UInt64>
+extension Moment {
+    /// Whether all that was submitted up to then is done, if the queues are as far as `now`.
+    func isOver(_ now: Moment) -> Bool { all(self .<= now) }
+    init(_ t: GPUTicket) { self = .zero; self[Int(t.queue.id)] = t.value }
+}
+
+/// Some bytes in a buffer, for Metal before 4, and for Metal 4.
+struct Place { let buffer: any MTLBuffer, offset: Int, address: UInt64 }
 
 /// Memory for what is only needed once: one thing after another in big buffers, which are used again when the GPU is done with them.
 struct Temporaries {
-    private var chunks: [(buffer: any MTLBuffer, ticket: UInt64)] = [], used = 0, isOpen = false
-    var all: some Sequence<any MTLBuffer> { chunks.lazy.map { $0.buffer } }
+    struct Chunk { let buffer: any MTLBuffer, id: UInt32, address: UInt64, size: Int; var end = Moment(repeating: .max) }
+    private var chunks: [Chunk] = [], current: Chunk?, used = 0, pending = Moment.zero
+    /// What the places of arguments are a multiple of. Simulators need more.
+    #if targetEnvironment(simulator)
+    static let alignment = 256
+    #else
+    static let alignment = 16
+    #endif
 
-    func fits(_ size: Int) -> Bool { isOpen && used + size <= chunks[chunks.count - 1].buffer.length }
-    mutating func add(_ buffer: any MTLBuffer) { chunks.append((buffer, 0)); used = 0; isOpen = true }
-    /// Takes the smallest one out that the GPU has finished with and that is large enough.
-    mutating func reuse(_ size: Int, _ done: UInt64) -> (any MTLBuffer)? {
-        let all = chunks.indices.filter { !(isOpen && $0 == chunks.count - 1) && chunks[$0].ticket <= done && chunks[$0].buffer.length >= size }
-        guard let i = all.min(by: { chunks[$0].buffer.length < chunks[$1].buffer.length }) else { return nil }
-        return chunks.remove(at: i).buffer
+    func fits(_ size: Int) -> Bool { if let current { used + size <= current.size } else { false } }
+    /// The number of its buffer in the table.
+    mutating func add(_ buffer: any MTLBuffer, id: UInt32) { close(); current = Chunk(buffer: buffer, id: id, address: buffer.gpuAddress, size: buffer.length) }
+    /// Begins with a chunk that the GPU has finished with, if there is one that is large enough: the smallest.
+    mutating func reuse(_ size: Int, _ now: Moment) -> Bool {
+        let all = chunks.indices.filter { chunks[$0].size >= size && chunks[$0].end.isOver(now) }
+        guard let i = all.min(by: { chunks[$0].size < chunks[$1].size }) else { return false }
+        var c = chunks.remove(at: i)
+        c.end = Moment(repeating: .max)
+        close(); current = c
+        return true
     }
-    /// Room must have been made for it.
-    mutating func take(_ bytes: RawSpan, _ size: Int, _ ticket: UInt64) -> GPUPointer<UInt8> {
-        let last = chunks.count - 1, buffer = chunks[last].buffer, place = used
-        precondition(metal_write(buffer, place, bytes))
-        chunks[last].ticket = ticket; used += size
-        return GPUPointer(rawValue: buffer.gpuAddress) + place
+    private mutating func close() { if let current { chunks.append(current) }; current = nil; used = 0 }
+    /// So many bytes, for which room must have been made.
+    mutating func take(_ count: Int) -> (place: Place, id: UInt32) {
+        guard let c = current else { preconditionFailure("no room was made") }
+        let start = used
+        used = (start + count + Self.alignment - 1) & ~(Self.alignment - 1)
+        return (Place(buffer: c.buffer, offset: start, address: c.address + UInt64(start)), c.id)
     }
-    /// What comes now belongs to the next frame, which must not share a chunk that is given back earlier.
-    mutating func submit() { if used > 0 { isOpen = false } }
+    /// What was taken so far is needed until `ticket`. What comes now belongs to the next submission, which must not share a chunk that is given back earlier.
+    /// - Parameter isLast: Whether nothing else is being taken down, which would need it for longer.
+    mutating func submit(_ ticket: GPUTicket, isLast: Bool) {
+        pending = pointwiseMax(pending, Moment(ticket))
+        guard isLast else { return }
+        if used > 0 { close() }
+        for i in chunks.indices where chunks[i].end[0] == .max { chunks[i].end = pending }
+        pending = .zero
+    }
 }
 
+/// Writes the arguments of one submission one after the other. It gets a whole page at once, so that it needn't ask the device each time.
+struct Pen {
+    private(set) var page: Place?
+    private var room = metal_room(start: 0, size: 0), used = 0
+
+    /// Returns where they are in its page.
+    @inline(always) mutating func write(_ a: borrowing GPUArguments, for signature: GPUSignature, _ device: MetalDevice) throws(GPUError) -> Int {
+        if used + GPUArguments.capacity > room.size {
+            let p = try device.page(1 << 15)
+            page = p; room = metal_open(p.buffer, p.offset, 1 << 15); used = 0
+        }
+        let start = used
+        metal_put(room, start, a.bytes)
+        used = (start + a.byteCount + Temporaries.alignment - 1) & ~(Temporaries.alignment - 1)
+        var empty = a.emptyWords
+        // An array without values has no place that is its own.
+        while empty != 0 {
+            let word = empty.trailingZeroBitCount, address: InlineArray<1, UInt64> = [device.nowhere(isWritten: signature.writtenWords >> UInt64(word) & 1 != 0)]
+            empty &= empty - 1
+            metal_put(room, start + 8 * word, address.span.bytes)
+        }
+        return start
+    }
+}
+
+/// The shaders of a pipeline or a kernel, as far as both are the same.
+struct Program {
+    let signature: GPUSignature
+    /// Where they tell of an index that there isn't, if they do.
+    let report: Place?, names: String
+
+    /// What went wrong, if anything did since somebody asked.
+    func mistake() -> GPUError? {
+        guard let report else { return nil }
+        var words = InlineArray<4, UInt32>(repeating: 0)
+        var span = words.mutableSpan, bytes = span.mutableBytes
+        guard metal_get(report.buffer, report.offset, &bytes), words[0] != 0 else { return nil }
+        let (array, index, count) = (words[1], words[2], words[3])
+        let none = InlineArray<4, UInt32>(repeating: 0)
+        _ = metal_write(report.buffer, report.offset, none.span.bytes)
+        return .badIndex("\(names) wanted number \(index) of \(array == 0 ? "a room" : "array \(array)"), which has \(count). It gets \(signature.description).")
+    }
+}
 final class Pipeline {
-    let state: any MTLRenderPipelineState, wants: Wants
+    let state: any MTLRenderPipelineState, program: Program
     /// How many threads groups have, if it makes meshes.
     let mesh: (threads: MTLSize, object: MTLSize)?
-    init(_ state: any MTLRenderPipelineState, _ wants: Wants, _ d: GPUPipelineDescriptor) {
-        self.state = state; self.wants = wants
-        mesh = d.mesh.map { (MTLSize(width: max($0.meshThreads, 1), height: 1, depth: 1), MTLSize(width: max($0.objectThreads, 1), height: 1, depth: 1)) }
+    init(_ state: any MTLRenderPipelineState, _ program: Program, _ mesh: (Shader, object: Shader?)?) {
+        self.state = state; self.program = program
+        self.mesh = mesh.map { (MTLSize(width: max($0.0.program.group, 1), height: 1, depth: 1), MTLSize(width: max($0.object?.program.group ?? 1, 1), height: 1, depth: 1)) }
     }
 }
 final class Kernel {
-    let state: any MTLComputePipelineState, wants: Wants
-    /// How many threads the GPU runs at once, and how many can be in a group.
-    let wide: Int, most: Int
-    init(_ state: any MTLComputePipelineState, _ wants: Wants) { self.state = state; self.wants = wants; wide = state.threadExecutionWidth; most = state.maxTotalThreadsPerThreadgroup }
-}
-
-/// The arguments that a shader has declared.
-struct Wants {
-    private var shape: GPUShape?, size = 0
-    private(set) var names = ""
-
-    init(_ bindings: [any MTLBinding]) {
-        for case let b as any MTLBufferBinding in bindings where b.index == 0 && b.isUsed {
-            guard let s = b.bufferStructType else { continue }
-            var all = GPUShape()
-            names = "\(b.name): "
-            add(s, &all)
-            shape = all; size = b.bufferDataSize
-            return
-        }
-    }
-    private mutating func add(_ s: MTLStructType, _ all: inout GPUShape) {
-        for m in s.members {
-            names += "\(m.name) "
-            add(m.dataType, m.structType(), m.arrayType(), m.pointerType(), &all)
-            // Where a shader may write, it must have been given something to write to.
-            if let access = m.pointerType()?.access ?? m.textureReferenceType()?.access, access != .readOnly { all.changeLast() }
-        }
-    }
-    private mutating func add(_ type: MTLDataType, _ s: MTLStructType?, _ a: MTLArrayType?, _ p: MTLPointerType?, _ all: inout GPUShape) {
-        if let s { return add(s, &all) }
-        if let a { for _ in 0..<a.arrayLength { add(a.elementType, a.elementStructType(), a.element(), a.elementPointerType(), &all) }; return }
-        // A pointer to bytes or to nothing in particular may be to anything.
-        if type == .pointer { return all.append(.pointer, stride: p.map { $0.dataSize == 1 ? 0 : $0.dataSize } ?? 0) }
-        all.append(Self.kind(type))
-    }
-    private static func kind(_ t: MTLDataType) -> GPUShape.Kind {
-        switch t {
-        case .float: .float; case .float2: .float2; case .float3: .float3; case .float4: .float4
-        case .uint: .uint; case .uint2: .uint2; case .uint3: .uint3; case .uint4: .uint4
-        case .int: .int; case .int2: .int2; case .int3: .int3; case .int4: .int4
-        // A texture is its number. Where shaders can't find it by that, they declare a `ulong` in its place.
-        case .ulong, .texture, .sampler: .ulong
-        default: .other
-        }
-    }
-    func check(_ a: borrowing GPUArguments) throws(GPUError) {
-        guard let shape else { return }
-        if shape.changesWhatIsLent(a.shape) { throw .badArguments("The shader could write to something that it was only given to read. Declare it as const there. It has \(names)") }
-        if !shape.fits(a.shape) || (a.byteCount + 15) & ~15 < size { throw .badArguments(names) }
-    }
+    let state: any MTLComputePipelineState, program: Program
+    /// How many threads the GPU runs at once, how many can be in a group, and how many have to be, if the shader counts on it.
+    let wide: Int, most: Int, group: Int
+    init(_ state: any MTLComputePipelineState, _ program: Program, group: Int) { self.state = state; self.program = program; self.group = group; wide = state.threadExecutionWidth; most = state.maxTotalThreadsPerThreadgroup }
 }
 
 extension MetalDevice {

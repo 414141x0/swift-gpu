@@ -1,5 +1,5 @@
 // CMetalBytes/bytes.h
-// The calls of Metal that take or give plain memory.
+// The calls of Metal that take or give plain memory, and what its two generations have in common.
 //
 // Every pointer says how much it points to and that it isn't kept, so that Swift hands over spans and has nothing to check by itself.
 
@@ -19,6 +19,19 @@ static inline bool metal_write(id<MTLBuffer> _Nonnull to, long offset, const voi
     if (offset < 0 || n < 0 || n > size || offset > size - n) return false;
     memcpy((char *)to.contents + offset, bytes, (size_t)n);
     return true;
+}
+
+/// Some bytes of a buffer that is only written to, so that Metal needn't be asked each time where they are. Whoever has one keeps the buffer.
+typedef struct { uintptr_t start; long size; } metal_room;
+static inline metal_room metal_open(id<MTLBuffer> _Nonnull of, long offset, long n) {
+    long size = (long)of.length;
+    if (offset < 0 || n < 0 || n > size || offset > size - n) __builtin_trap();
+    return (metal_room){ (uintptr_t)of.contents + (uintptr_t)offset, n };
+}
+/// Copies bytes there, and stops the program if they don't fit.
+static inline void metal_put(metal_room to, long offset, const void *_Nonnull __sized_by(n) bytes __noescape, long n) {
+    if (offset < 0 || n < 0 || n > to.size || offset > to.size - n) __builtin_trap();
+    memcpy(__unsafe_forge_bidi_indexable(char *, to.start + (uintptr_t)offset, n), bytes, (size_t)n);
 }
 
 /// Copies bytes out of a buffer. Returns false, and does nothing, if there aren't as many.
@@ -46,30 +59,6 @@ static inline bool metal_read(id<MTLTexture> _Nonnull from, long size, void *_No
     [from getBytes:bytes bytesPerRow:(NSUInteger)row fromRegion:MTLRegionMake2D(0, 0, from.width, from.height) mipmapLevel:0];
     return true;
 }
-/// Gives both functions of a draw the same few bytes. Metal copies them, and takes 4096 at most.
-static inline bool metal_set_arguments(id<MTLRenderCommandEncoder> _Nonnull to, const void *_Nonnull __sized_by(n) bytes __noescape, long n) {
-    if (n <= 0 || n > 4096) return false;
-    [to setVertexBytes:bytes length:(NSUInteger)n atIndex:0];
-    [to setFragmentBytes:bytes length:(NSUInteger)n atIndex:0];
-    return true;
-}
-static inline bool metal_set_job_arguments(id<MTLComputeCommandEncoder> _Nonnull to, const void *_Nonnull __sized_by(n) bytes __noescape, long n) {
-    if (n <= 0 || n > 4096) return false;
-    [to setBytes:bytes length:(NSUInteger)n atIndex:0];
-    return true;
-}
-/// The same for functions that make meshes. Those that a pipeline doesn't have don't mind.
-static inline bool metal_set_mesh_arguments(id<MTLRenderCommandEncoder> _Nonnull to, const void *_Nonnull __sized_by(n) bytes __noescape, long n) {
-    if (n <= 0 || n > 4096) return false;
-    [to setObjectBytes:bytes length:(NSUInteger)n atIndex:0];
-    [to setMeshBytes:bytes length:(NSUInteger)n atIndex:0];
-    [to setFragmentBytes:bytes length:(NSUInteger)n atIndex:0];
-    return true;
-}
-/// Says what number `index` of a shader's constants is. All types it can be have four bytes or fewer.
-static inline void metal_set_constant(MTLFunctionConstantValues *_Nonnull to, uint32_t bits, MTLDataType type, long index) {
-    [to setConstantValue:&bits type:type atIndex:(NSUInteger)index];
-}
 /// Bytes of a buffer, from a place on. They are only there as long as `owner`, which has nothing else to do with them: the buffer must stay as long.
 static inline void *_Nonnull __sized_by(n) metal_contents(const void *_Nonnull __sized_by(one) owner __lifetimebound, long one, id<MTLBuffer> _Nonnull of, long offset, long n) {
     (void)owner; (void)one;
@@ -80,4 +69,60 @@ static inline void *_Nonnull __sized_by(n) metal_contents(const void *_Nonnull _
 /// The number by which shaders know a texture.
 static inline uint64_t metal_address(id<MTLTexture> _Nonnull t) { return t.gpuResourceID._impl; }
 static inline uint64_t metal_sampler_address(id<MTLSamplerState> _Nonnull s) { return s.gpuResourceID._impl; }
+
+/// Shaders that were compiled already. If Metal doesn't take them, `failed` is told why.
+static inline id<MTLLibrary> _Nullable metal_library(id<MTLDevice> _Nonnull device, const void *_Nonnull __sized_by(n) bytes __noescape, long n, void (^_Nonnull __attribute__((noescape)) failed)(NSString *_Nonnull)) {
+    NSError *error = nil;
+    id<MTLLibrary> made = [device newLibraryWithData:dispatch_data_create(bytes, (size_t)n, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:&error];
+    if (!made) failed(error.localizedDescription ?: @"Metal doesn't take it");
+    return made;
+}
+
+NS_ASSUME_NONNULL_BEGIN
+// The encoders of Metal 4 and those from before have nothing in common for the compiler, but many of their methods are the same. So they can be used as one of these.
+// (Sizes are signed here, as Swift sees them in Metal itself.)
+@protocol MetalJobs <NSObject>
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state;
+- (void)dispatchThreads:(MTLSize)count threadsPerThreadgroup:(MTLSize)group NS_SWIFT_NAME(dispatchThreads(_:threadsPerThreadgroup:));
+- (void)dispatchThreadgroups:(MTLSize)count threadsPerThreadgroup:(MTLSize)group NS_SWIFT_NAME(dispatchThreadgroups(_:threadsPerThreadgroup:));
+@end
+@protocol MetalCopies <NSObject>
+- (void)copyFromBuffer:(id<MTLBuffer>)from sourceOffset:(NSInteger)start toBuffer:(id<MTLBuffer>)to destinationOffset:(NSInteger)place size:(NSInteger)size
+    NS_SWIFT_NAME(copy(from:sourceOffset:to:destinationOffset:size:));
+- (void)copyFromBuffer:(id<MTLBuffer>)from sourceOffset:(NSInteger)start sourceBytesPerRow:(NSInteger)row sourceBytesPerImage:(NSInteger)image sourceSize:(MTLSize)size
+             toTexture:(id<MTLTexture>)to destinationSlice:(NSInteger)slice destinationLevel:(NSInteger)level destinationOrigin:(MTLOrigin)origin
+    NS_SWIFT_NAME(copy(from:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:to:destinationSlice:destinationLevel:destinationOrigin:));
+- (void)copyFromTexture:(id<MTLTexture>)from sourceSlice:(NSInteger)slice sourceLevel:(NSInteger)level sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size
+               toBuffer:(id<MTLBuffer>)to destinationOffset:(NSInteger)place destinationBytesPerRow:(NSInteger)row destinationBytesPerImage:(NSInteger)image
+    NS_SWIFT_NAME(copy(from:sourceSlice:sourceLevel:sourceOrigin:sourceSize:to:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:));
+- (void)generateMipmapsForTexture:(id<MTLTexture>)texture NS_SWIFT_NAME(generateMipmaps(for:));
+@end
+@protocol MetalDraws <NSObject>
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state;
+- (void)setDepthStencilState:(nullable id<MTLDepthStencilState>)state;
+- (void)setStencilReferenceValue:(uint32_t)value;
+- (void)setCullMode:(MTLCullMode)mode;
+- (void)setViewport:(MTLViewport)viewport;
+- (void)setScissorRect:(MTLScissorRect)rect;
+- (void)drawPrimitives:(MTLPrimitiveType)shape vertexStart:(NSInteger)start vertexCount:(NSInteger)count instanceCount:(NSInteger)instances
+    NS_SWIFT_NAME(drawPrimitives(type:vertexStart:vertexCount:instanceCount:));
+- (void)drawMeshThreadgroups:(MTLSize)count threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh
+    NS_SWIFT_NAME(drawMeshThreadgroups(_:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:));
+- (void)endEncoding;
+@end
+static inline id<MetalJobs> metal_jobs(id<MTLComputeCommandEncoder> e) { return (id<MetalJobs>)e; }
+static inline id<MetalCopies> metal_copies(id<MTLBlitCommandEncoder> e) { return (id<MetalCopies>)e; }
+static inline id<MetalDraws> metal_draws(id<MTLRenderCommandEncoder> e) { return (id<MetalDraws>)e; }
+#if !TARGET_OS_SIMULATOR
+static inline id<MetalJobs> metal4_jobs(id<MTL4ComputeCommandEncoder> e) { return (id<MetalJobs>)e; }
+static inline id<MetalCopies> metal4_copies(id<MTL4ComputeCommandEncoder> e) { return (id<MetalCopies>)e; }
+static inline id<MetalDraws> metal4_draws(id<MTL4RenderCommandEncoder> e) { return (id<MetalDraws>)e; }
+/// Hands work over, and has `done` told when the GPU is through with it: how long it took, and whether all went well.
+static inline void metal4_commit(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> buffer, void (^NS_SWIFT_SENDABLE done)(bool isFine, double seconds)) {
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) { done(f.error == nil, f.GPUEndTime - f.GPUStartTime); }];
+    [queue commit:&buffer count:1 options:options];
+}
+#endif
+NS_ASSUME_NONNULL_END
 #endif

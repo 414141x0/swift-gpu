@@ -1,27 +1,33 @@
 // GPU/Arguments.swift
 // What shaders are told.
 
-/// Something that a shader can get as an argument.
+public import ShaderIR
+public import Shaders
+
+/// Something that a shader can get as an argument: a number, a vector, an array, a texture or a sampler.
 public protocol GPUValue: Sendable {
     func append(to arguments: inout GPUArguments)
 }
 
-/// The arguments of a draw or a job: the members of the struct that the shader gets as its first buffer, in the same order.
+/// The arguments of a draw or a job, in the order in which the shader asks for them.
 ///
-///     struct Arguments { device float *numbers; float2 size; float radius; };             // in the shader
-///     GPUArguments(numbers.pointer, SIMD2<Float>(width, height), Float(3))                // in the program
+///     GPUArguments(numbers, results, Float(3))                                                             // in the program
+///     let from = p.reads(float.self), to = p.writes(float.self), by = p.value(float.self)                   // in the shader
 ///
-/// They are laid out as shaders expect them. If one is missing or is of another type than in the shader, the device throws an error instead of running it.
+/// If one is missing, or of another type than the shader has asked for, the device throws an error instead of running it.
 @frozen public struct GPUArguments: Sendable {
-    /// How many bytes fit. Put more into an array, and give the shader a pointer to it.
+    /// How many bytes fit. Put more into an array.
     public static var capacity: Int { 512 }
 
     @usableFromInline var storage = InlineArray<64, UInt64>(repeating: 0)
     @usableFromInline var used = 0
     @inlinable public var byteCount: Int { used }
-    /// Which members there are, for the device to compare with those of the shader.
+    /// What they are, for the device to compare with what the shader wants.
     @usableFromInline var members = GPUShape()
     @inlinable public var shape: GPUShape { members }
+    /// Which of its words say where an array is that has nothing in it. The device has a place for shaders to look at instead.
+    @usableFromInline var empty: UInt64 = 0
+    @inlinable public var emptyWords: UInt64 { empty }
     /// The textures, for a device that can't tell shaders where they are.
     @usableFromInline var bound: [GPUTexture] = []
     @inlinable public var textures: [GPUTexture] { bound }
@@ -37,25 +43,50 @@ public protocol GPUValue: Sendable {
         e.append(to: &self); f.append(to: &self); g.append(to: &self); h.append(to: &self)
     }
 
+    /// All of them, up to a multiple of eight.
     public var bytes: RawSpan {
-        @_lifetime(borrow self) borrowing get { storage.span.bytes.extracting(first: (byteCount &+ 15) & ~15) }
+        @_lifetime(borrow self) borrowing get { storage.span.bytes.extracting(first: (used &+ 7) & ~7) }
     }
+    /// The 64 bits from a place on that is a multiple of eight.
+    @inlinable func word(at byte: Int) -> UInt64 { storage[byte >> 3] }
 
     @inlinable public mutating func append(_ value: some GPUValue) { value.append(to: &self) }
-    /// Adds something that the shader has to leave as it is. If it is declared without `const` there, the device throws an error.
-    @inlinable public mutating func append(reading value: some GPUValue) { value.append(to: &self); members.lendLast() }
+    /// Adds something that the shader has to leave as it is. If it could write there, the device throws an error.
+    @inlinable public mutating func append(reading value: some GPUValue) { let n = members.count; value.append(to: &self); members.lend(from: n) }
 
-    /// Adds a member of `size` bytes, which starts at a multiple of `alignment`.
-    @inlinable mutating func append<T: ConvertibleToBytes & BitwiseCopyable>(_ value: T, _ kind: GPUShape.Kind, size: Int, alignment: Int, stride: Int = 0) {
+    /// Adds `size` bytes at a multiple of `alignment`.
+    @inlinable mutating func put<T: ConvertibleToBytes & BitwiseCopyable>(_ value: T, size: Int, alignment: Int) {
         let place = (used &+ alignment &- 1) & ~(alignment &- 1)
         precondition(place &+ size <= Self.capacity, "too many arguments: put some into an array")
         var span = storage.mutableSpan, bytes = span.mutableBytes
         bytes.storeBytes(of: value, toByteOffset: place, as: T.self)
         used = place &+ size
-        members.append(kind, stride: stride)
+    }
+    /// Adds a number or a vector.
+    @inlinable mutating func append<T: HostValue>(value x: T) {
+        let type = T.shaderType, size = type.byteCount, bits = x.shaderBits
+        switch type.scalar.byteCount {
+        case 4:
+            if size == 4 { put(bits.x, size: 4, alignment: 4) } else if size == 8 { put(bits.lowHalf, size: 8, alignment: 8) } else { put(bits, size: 16, alignment: 16) }
+        case 2:
+            let b = SIMD4<UInt16>(truncatingIfNeeded: bits)
+            if size == 2 { put(b.x, size: 2, alignment: 2) } else if size == 4 { put(b.lowHalf, size: 4, alignment: 4) } else { put(b, size: 8, alignment: 8) }
+        default:
+            let b = SIMD4<UInt8>(truncatingIfNeeded: bits)
+            if size == 1 { put(b.x, size: 1, alignment: 1) } else if size == 2 { put(b.lowHalf, size: 2, alignment: 2) } else { put(b, size: 4, alignment: 4) }
+        }
+        members.append(type.key)
+    }
+    @inlinable mutating func append<T>(array a: GPUArray<T>) {
+        put(a.pointer.rawValue, size: 8, alignment: 8)
+        if a.count == 0 { empty |= 1 &<< UInt64((used &- 8) >> 3) }
+        put(UInt32(truncatingIfNeeded: min(a.count, Int(UInt32.max))), size: 4, alignment: 4)
+        members.append(GPUShape.array, stride: MemoryLayout<T>.stride)
+        members.append(UInt32.shaderType.key)
     }
     @inlinable mutating func append(texture t: GPUTexture) {
-        append(t.address, .ulong, size: 8, alignment: 8)
+        put(t.address, size: 8, alignment: 8)
+        members.append(GPUShape.texture)
         if t.address != 0 { return }
         if t == .none, bound.isEmpty { places &+= 1; return }
         while bound.count < places { bound.append(.none) }
@@ -63,38 +94,94 @@ public protocol GPUValue: Sendable {
     }
 }
 
-/// Which members a struct has, as two numbers that are the same for the same members.
+/// What arguments are, as a number that is the same for the same ones.
 @frozen public struct GPUShape: Hashable, BitwiseCopyable, Sendable {
-    public enum Kind: UInt8, Sendable {
-        case float, float2, float3, float4, uint, uint2, uint3, uint4, int, int2, int3, int4, ulong, pointer, other
-        /// The same with more numbers.
-        @inlinable public func larger(by n: UInt8) -> Kind { Kind(rawValue: rawValue + n) ?? .other }
-    }
-    /// With and without the sizes of what pointers point to.
-    @usableFromInline var strict: UInt64 = 0xCBF2_9CE4_8422_2325, loose: UInt64 = 0xCBF2_9CE4_8422_2325
-    /// Whether all of these sizes are known.
-    @usableFromInline var isStrict = true
-    /// Which members are only lent for reading, and which ones a shader may write through. There is a bit for each of the first 64.
+    @usableFromInline var hash: UInt64 = 0xCBF2_9CE4_8422_2325
+    /// Which of them are only lent for reading, and which ones a shader may write to. There is a bit for each of the first 64.
     @usableFromInline var lent: UInt64 = 0, changed: UInt64 = 0, count: UInt64 = 0
-
     @inlinable public init() {}
-    /// - Parameter stride: How far apart the values are that a pointer points to, or 0 if anything may be there.
-    @inlinable public mutating func append(_ kind: Kind, stride: Int = 0) {
-        strict = (strict ^ UInt64(kind.rawValue) ^ UInt64(stride) &<< 8) &* 0x100_0000_01B3
-        loose = (loose ^ UInt64(kind.rawValue)) &* 0x100_0000_01B3
-        if kind == .pointer, stride == 0 { isStrict = false }
-        count &+= 1
-    }
-    /// The last member is only lent for reading.
-    @inlinable public mutating func lendLast() { lent |= 1 << (count &- 1) }
-    /// The shader may write through the last member.
-    @inlinable public mutating func changeLast() { changed |= 1 << (count &- 1) }
-    /// Whether arguments with the shape `other` are what a shader has declared that has this shape.
-    public func fits(_ other: GPUShape) -> Bool { isStrict && other.isStrict ? strict == other.strict : loose == other.loose }
+
+    @usableFromInline static var array: UInt32 { 1 << 30 }
+    @usableFromInline static var texture: UInt32 { 2 << 30 }
+    @usableFromInline static var sampler: UInt32 { 3 << 30 }
+    /// - Parameter stride: How far one value is from the next in an array.
+    @inlinable mutating func append(_ key: UInt32, stride: Int = 0) { hash = (hash ^ UInt64(key) ^ UInt64(stride) &<< 32) &* 0x100_0000_01B3; count &+= 1 }
+    @inlinable mutating func lend(from n: UInt64) { lent |= ~0 &<< n & ~(~0 &<< count) }
+
+    /// Whether arguments with the shape `other` are what a shader wants that has this shape.
+    @inlinable public func fits(_ other: GPUShape) -> Bool { hash == other.hash }
     /// Whether the shader would write to something that is only lent for reading.
-    public func changesWhatIsLent(_ other: GPUShape) -> Bool { changed & other.lent != 0 }
-    public static func == (a: Self, b: Self) -> Bool { a.strict == b.strict && a.loose == b.loose }
-    public func hash(into h: inout Hasher) { h.combine(strict) }
+    @inlinable public func changesWhatIsLent(_ other: GPUShape) -> Bool { changed & other.lent != 0 }
+
+    public static func == (a: Self, b: Self) -> Bool { a.hash == b.hash }
+    public func hash(into h: inout Hasher) { h.combine(hash) }
+}
+
+/// What the shaders of a kernel or a pipeline want to be told. Devices check the arguments of every job and every draw with it.
+public final class GPUSignature: Sendable {
+    public let shape: GPUShape, byteCount: Int
+    /// The same in words, for whoever got it wrong.
+    public let description: String
+    /// Which words say where an array is that the shaders write to.
+    public let writtenWords: UInt64
+    /// Arrays of which every thread writes its own part: where they are among the arguments, and how many values a thread has.
+    @usableFromInline let owned: [(place: Int, each: Int)]
+
+    /// - Parameter shaders: They get the same arguments. One may ask for fewer than another, but not for others.
+    public init(_ shaders: [Shader]) throws(GPUError) {
+        let all = shaders.max { $0.program.fields.count < $1.program.fields.count }?.program.fields ?? []
+        var shape = GPUShape(), text = "", written: UInt64 = 0, owned: [(place: Int, each: Int)] = [], isCount = false
+        for (i, f) in all.enumerated() {
+            for s in shaders where i < s.program.fields.count {
+                let g = s.program.fields[i]
+                guard g.type == f.type, g.stride == f.stride, g.count == f.count else { throw .badShader("The shaders of one pipeline want different arguments, from number \(i + 1) on.") }
+                // One may read what the other changes.
+                if g.kind == .writes || (g.kind == .texture && g.type.access.rawValue >= TextureAccess.write.rawValue) { shape.changed |= 1 &<< shape.count; if f.stride > 0 { written |= 1 << UInt64(f.offset >> 3) } }
+                if g.kind == .writes, g.each > 0 { owned.append((f.offset, g.each)) }
+            }
+            for _ in 0..<f.count {
+                switch f.kind {
+                case .reads, .writes: shape.append(GPUShape.array, stride: f.stride)
+                case .value: shape.append(f.type.key)
+                case .texture: shape.append(GPUShape.texture)
+                case .sampler: shape.append(GPUShape.sampler)
+                }
+            }
+            if isCount { isCount = false; continue }
+            isCount = f.stride > 0
+            text += (text.isEmpty ? "" : ", ") + Self.name(f)
+        }
+        self.shape = shape; description = text.isEmpty ? "nothing" : text; writtenWords = written; self.owned = owned
+        byteCount = shaders.reduce(0) { max($0, $1.program.argumentBytes) }
+    }
+    private static func name(_ f: Field) -> String {
+        let t = f.type
+        if f.stride > 0 {
+            let what = t.pointee == ValueType(.uint8) && f.stride > 1 ? "structs of \(f.stride) bytes" : name(t.pointee)
+            return "an array of \(what)\(f.kind == .writes ? " to write to" : "")"
+        }
+        return f.kind == .texture ? (f.count > 1 ? "\(f.count) textures" : "a texture") : f.kind == .sampler ? "a sampler" : name(t)
+    }
+    private static func name(_ t: ValueType) -> String {
+        let s = switch t.scalar {
+        case .bool: "Bool"; case .int8: "Int8"; case .uint8: "UInt8"; case .int16: "Int16"; case .uint16: "UInt16"; case .int32: "Int32"; case .uint32: "UInt32"
+        case .int64: "Int64"; case .uint64: "UInt64"; case .half: "Float16"; case .float: "Float"
+        }
+        return t.lanes == 1 ? s : "SIMD\(t.lanes)<\(s)>"
+    }
+
+    /// Throws if these aren't the arguments that the shaders want.
+    @inlinable public func check(_ a: borrowing GPUArguments) throws(GPUError) { if !shape.fits(a.shape) || shape.changesWhatIsLent(a.shape) { throw complaint(a.shape) } }
+    @usableFromInline func complaint(_ other: GPUShape) -> GPUError {
+        shape.fits(other) ? .badArguments("The shader writes to something that it was only given to read. It wants \(description).") : .badArguments("The shader wants \(description).")
+    }
+    /// Throws if threads would have no place of their own in an array that each of them writes to.
+    @inlinable public func check(_ a: borrowing GPUArguments, threads: Int) throws(GPUError) {
+        for o in owned {
+            let count = Int(UInt32(truncatingIfNeeded: a.word(at: o.place + 8)))
+            if threads * o.each > count { throw .badArguments("\(threads) threads write \(o.each) values each into an array of \(count).") }
+        }
+    }
 }
 
 /// The argument that isn't there.
@@ -103,41 +190,20 @@ public struct GPUNothing: GPUValue {
     @inlinable public func append(to arguments: inout GPUArguments) {}
 }
 
-extension Float: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(self, .float, size: 4, alignment: 4) } }
-extension UInt32: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(self, .uint, size: 4, alignment: 4) } }
-extension Int32: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(self, .int, size: 4, alignment: 4) } }
-extension UInt64: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(self, .ulong, size: 8, alignment: 8) } }
+extension GPUArray: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(array: self) } }
 extension GPUTexture: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(texture: self) } }
-extension GPUPointer: GPUValue {
-    /// Bytes stand for anything.
-    @inlinable public func append(to a: inout GPUArguments) { a.append(rawValue, .pointer, size: 8, alignment: 8, stride: MemoryLayout<Pointee>.stride == 1 ? 0 : MemoryLayout<Pointee>.stride) }
-}
-extension GPUArray: GPUValue { @inlinable public func append(to a: inout GPUArguments) { pointer.append(to: &a) } }
+extension GPUSampler: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.put(address, size: 8, alignment: 8); a.members.append(GPUShape.sampler) } }
+/// Several textures, of which the shader picks by number.
+extension Array: GPUValue where Element == GPUTexture { @inlinable public func append(to a: inout GPUArguments) { for t in self { a.append(texture: t) } } }
 
-/// Numbers of four bytes that shaders have vectors of.
-public protocol GPUScalar: Sendable {
-    var gpuBits: UInt32 { get }
-    /// What a vector of two is.
-    static var gpuPair: GPUShape.Kind { get }
-}
-extension Float: GPUScalar {
-    @inlinable public var gpuBits: UInt32 { bitPattern }
-    @inlinable public static var gpuPair: GPUShape.Kind { .float2 }
-}
-extension UInt32: GPUScalar {
-    @inlinable public var gpuBits: UInt32 { self }
-    @inlinable public static var gpuPair: GPUShape.Kind { .uint2 }
-}
-extension Int32: GPUScalar {
-    @inlinable public var gpuBits: UInt32 { UInt32(bitPattern: self) }
-    @inlinable public static var gpuPair: GPUShape.Kind { .int2 }
-}
-extension SIMD2: GPUValue where Scalar: GPUScalar {
-    @inlinable public func append(to a: inout GPUArguments) { a.append(SIMD2<UInt32>(x.gpuBits, y.gpuBits), Scalar.gpuPair, size: 8, alignment: 8) }
-}
-extension SIMD3: GPUValue where Scalar: GPUScalar {
-    @inlinable public func append(to a: inout GPUArguments) { a.append(SIMD4<UInt32>(x.gpuBits, y.gpuBits, z.gpuBits, 0), Scalar.gpuPair.larger(by: 1), size: 16, alignment: 16) }
-}
-extension SIMD4: GPUValue where Scalar: GPUScalar {
-    @inlinable public func append(to a: inout GPUArguments) { a.append(SIMD4<UInt32>(x.gpuBits, y.gpuBits, z.gpuBits, w.gpuBits), Scalar.gpuPair.larger(by: 2), size: 16, alignment: 16) }
-}
+extension Float: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension Float16: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension UInt32: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension Int32: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension UInt16: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension Int16: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension UInt8: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension Int8: GPUValue { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension SIMD2: GPUValue where Scalar: HostNumber { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension SIMD3: GPUValue where Scalar: HostNumber { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }
+extension SIMD4: GPUValue where Scalar: HostNumber { @inlinable public func append(to a: inout GPUArguments) { a.append(value: self) } }

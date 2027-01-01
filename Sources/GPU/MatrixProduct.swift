@@ -1,6 +1,8 @@
 // GPU/MatrixProduct.swift
 // Products of large matrices.
 
+import Shaders
+
 /// Multiplies matrices that lie in arrays row by row, without gaps.
 ///
 ///     let multiplier = try GPUMatrixMultiplier(device: gpu)
@@ -11,7 +13,7 @@
 public struct GPUMatrixMultiplier<Device: GPUDevice> {
     public let device: Device
     private let kernel: GPUKernel
-    public init(device: Device) throws(GPUError) { self.device = device; kernel = try device.makeKernel(source: Self.source, function: "multiply") }
+    public init(device: Device) throws(GPUError) { self.device = device; kernel = try device.makeKernel(Self.multiply) }
 
     /// Takes down c = a × b.
     /// - Parameters:
@@ -23,49 +25,44 @@ public struct GPUMatrixMultiplier<Device: GPUDevice> {
         let last = rowOffset + rows
         guard rowOffset >= 0, last * inner <= a.count, inner * columns <= b.count, last * columns <= output.count, max(last * inner, inner * columns, last * columns) <= Int(UInt32.max) else { throw .badHandle }
         let wide = (columns + 31) / 32, tiles = wide * ((rows + 31) / 32)
-        try c.run(GPUJob(kernel, count: tiles * 128, groupSize: 128, GPUArguments(a[(rowOffset * inner)...], b, output[(rowOffset * columns)...], SIMD4(UInt32(rows), UInt32(inner), UInt32(columns), UInt32(wide)), UInt32(accumulate ? 1 : 0))))
+        try c.run(kernel, count: tiles * 128, a[(rowOffset * inner)...], b, output[(rowOffset * columns)...], SIMD4(UInt32(rows), UInt32(inner), UInt32(columns), UInt32(wide)), UInt32(accumulate ? 1 : 0))
     }
     /// The same as a submission of its own.
     public func submitMultiply(a: GPUArray<Float>, b: GPUArray<Float>, c output: GPUArray<Float>, rows: Int, inner: Int, columns: Int, rowOffset: Int = 0, accumulate: Bool = false) throws(GPUError) -> GPUTicket {
         try device.submit { c throws(GPUError) in try recordMultiply(into: &c, a: a, b: b, c: output, rows: rows, inner: inner, columns: columns, rowOffset: rowOffset, accumulate: accumulate) }
     }
 
-    private static var source: String { """
-        #include <metal_stdlib>
-        #include <metal_simdgroup_matrix>
-        using namespace metal;
-        struct Arguments { const device float* a; const device float* b; device float* c; uint4 size; uint adds; };
-
-        // A group does 32 x 32 values of the result with 128 threads, which are four times 32 that work as one: each does 16 x 16, as four squares.
-        kernel void multiply(constant Arguments& g [[buffer(0)]], uint me [[thread_position_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
-            threadgroup float a[32][32], b[32][32];
-            uint rows = g.size.x, inner = g.size.y, columns = g.size.z, top = group / g.size.w * 32, left = group % g.size.w * 32;
-            uint row = me / 64 * 16, column = me / 32 % 2 * 16;
-            simdgroup_float8x8 sums[2][2];
-            for (uint i = 0; i < 2; i++) for (uint j = 0; j < 2; j++) sums[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
-            for (uint k = 0; k < inner; k += 32) {
+    /// A group does 32 x 32 values of the result with 128 threads, which are four times 32 that work as one: each does 16 x 16, as four squares.
+    private static var multiply: Shader {
+        .kernel("multiply", group: 128) { p in
+            let a = p.reads(float.self), b = p.reads(float.self), c = p.shares(float.self), size = p.value(uint4.self), adds = p.value(uint.self) != 0
+            let rows = size.x, inner = size.y, columns = size.z, me = p.indexInGroup, group = p.group.x, top = group / size.w * 32, left = group % size.w * 32
+            let left32 = groupRoom(float.self, count: 1024), right32 = groupRoom(float.self, count: 1024), row = me / 64 * 16, column = me / 32 % 2 * 16
+            @Local var s0 = float8x8(); @Local var s1 = float8x8(); @Local var s2 = float8x8(); @Local var s3 = float8x8()
+            For((0..<inner).by(32)) { k in
                 // Everybody fetches eight values of both.
-                for (uint i = me; i < 1024; i += 128) {
-                    uint y = i / 32, x = i % 32;
-                    a[y][x] = top + y < rows && k + x < inner ? g.a[(top + y) * inner + k + x] : 0;
-                    b[y][x] = k + y < inner && left + x < columns ? g.b[(k + y) * columns + left + x] : 0;
+                for n in 0..<8 {
+                    let i = me + uint(128 * n), y = i / 32, x = i % 32
+                    @Local var l = float(0); @Local var r = float(0)
+                    If(top + y < rows && k + x < inner) { l = a[(top + y) * inner + k + x] }
+                    If(k + y < inner && left + x < columns) { r = b[(k + y) * columns + left + x] }
+                    left32[i] = l; right32[i] = r
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint n = 0; n < 32; n += 8) {
-                    simdgroup_float8x8 above, below, first, second;
-                    simdgroup_load(above, &a[row][n], 32); simdgroup_load(below, &a[row + 8][n], 32);
-                    simdgroup_load(first, &b[n][column], 32); simdgroup_load(second, &b[n][column + 8], 32);
-                    simdgroup_multiply_accumulate(sums[0][0], above, first, sums[0][0]); simdgroup_multiply_accumulate(sums[0][1], above, second, sums[0][1]);
-                    simdgroup_multiply_accumulate(sums[1][0], below, first, sums[1][0]); simdgroup_multiply_accumulate(sums[1][1], below, second, sums[1][1]);
+                barrier()
+                for n in 0..<4 {
+                    let n = uint(8 * n)
+                    let above = left32.matrix(at: row * 32 + n, row: 32), below = left32.matrix(at: (row + 8) * 32 + n, row: 32)
+                    let first = right32.matrix(at: n * 32 + column, row: 32), second = right32.matrix(at: n * 32 + column + 8, row: 32)
+                    s0.add(above, times: first); s1.add(above, times: second); s2.add(below, times: first); s3.add(below, times: second)
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                barrier()
             }
-            for (uint i = 0; i < 2; i++) for (uint j = 0; j < 2; j++) simdgroup_store(sums[i][j], &a[row + i * 8][column + j * 8], 32);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i = me; i < 1024; i += 128) {
-                uint y = top + i / 32, x = left + i % 32;
-                if (y < rows && x < columns) { device float& c = g.c[y * columns + x]; c = g.adds ? c + a[i / 32][i % 32] : a[i / 32][i % 32]; }
+            for (i, s) in [s0, s1, s2, s3].enumerated() { left32.setMatrix(s, at: (row + uint(i / 2 * 8)) * 32 + column + uint(i % 2 * 8), row: 32) }
+            barrier()
+            for n in 0..<8 {
+                let i = me + uint(128 * n), y = top + i / 32, x = left + i % 32
+                If(y < rows && x < columns) { let at = y * columns + x, v = left32[i]; c[at] = select(adds, c[at], 0) + v }
             }
         }
-        """ }
+    }
 }
