@@ -94,20 +94,33 @@ extension GPUDevice {
         return t
     }
     public func makeTensor<T: HostNumber & ConvertibleToBytes, let rank: Int>(_ values: [T], _ shape: InlineArray<rank, Int>) throws(GPUError) -> GPUTensor<T, rank> { try makeTensor(values.span, shape) }
+    // For generic code, and for numbers that only the GPU knows, one after the other.
+    @_disfavoredOverload public func makeTensor<T: HostNumber, let rank: Int>(_ values: Span<T>, _ shape: InlineArray<rank, Int>) throws(GPUError) -> GPUTensor<T, rank> {
+        let t = try makeTensor(of: T.self, shape)
+        guard values.count == t.count else { release(t); throw .badArguments("\(values.count) numbers for a tensor of \(t.count)") }
+        try write(values, to: t.array)
+        return t
+    }
+    @_disfavoredOverload public func makeTensor<T: HostNumber, let rank: Int>(_ values: [T], _ shape: InlineArray<rank, Int>) throws(GPUError) -> GPUTensor<T, rank> { try makeTensor(values.span, shape) }
     public func release<T: HostNumber, let rank: Int>(_ t: GPUTensor<T, rank>) { release(t.array) }
 }
 
 /// A tensor that is given back when nobody has it any more. See ``GPUUniqueArray``.
 public struct GPUUniqueTensor<Element: HostNumber, let rank: Int, Device: GPUDevice>: ~Copyable {
     @usableFromInline let device: Device
-    public let tensor: GPUTensor<Element, rank>
-    public init(_ shape: InlineArray<rank, Int>, on device: Device) throws(GPUError) { tensor = try device.makeTensor(of: Element.self, shape); self.device = device }
-    public init(_ tensor: GPUTensor<Element, rank>, of device: Device) { self.tensor = tensor; self.device = device }
+    // Swift 6.4.2 crashes if something that borrows is made from this in a closure and there is an `InlineArray` in here, such as the shape. So it is behind a box.
+    private let box: UniqueBox<GPUTensor<Element, rank>>
+    public var tensor: GPUTensor<Element, rank> { box.value }
+    public init(_ shape: InlineArray<rank, Int>, on device: Device) throws(GPUError) { self.init(try device.makeTensor(of: Element.self, shape), of: device) }
+    public init(_ tensor: GPUTensor<Element, rank>, of device: Device) { box = UniqueBox(tensor); self.device = device }
     deinit { device.release(tensor) }
 }
 extension GPUUniqueTensor where Element: ConvertibleFromBytes & ConvertibleToBytes {
     /// A copy of all of its numbers, row after row. Waits until the GPU has nothing left to do.
     public borrowing func values() throws(GPUError) -> [Element] { device.waitUntilIdle(); return try device.withContents(of: tensor.array) { s in s.indices.map { s[$0] } } }
+}
+extension GPUUniqueTensor {
+    @_disfavoredOverload public borrowing func values() throws(GPUError) -> [Element] { device.waitUntilIdle(); return try device.values(of: tensor.array) }
 }
 extension GPUAccess {
     public mutating func reads<T: HostNumber, let rank: Int, D: GPUDevice>(_ t: borrowing GPUUniqueTensor<T, rank, D>) { reads(t.tensor) }

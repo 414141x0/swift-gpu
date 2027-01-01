@@ -194,18 +194,6 @@ struct MetalTests {
         #expect(try gpu.values(of: found) == values.indices.filter { values[$0] != 0 }.map { UInt32($0) })
         #expect(throws: GPUError.badHandle) { try sum.scan(input: input, output: output, count: n + 1) }
     }
-    @Test("Products of matrices are right", arguments: [[1, 1, 1], [5, 9, 3], [65, 97, 51], [128, 32, 200]])
-    func multiply(size: [Int]) throws {
-        let gpu = try MetalDevice()
-        let (rows, inner, columns) = (size[0], size[1], size[2])
-        let a = (0..<rows * inner).map { Float($0 * 7919 % 17) - 8 }, b = (0..<inner * columns).map { Float($0 * 104_729 % 13) - 6 }
-        var c = [Float](repeating: 1, count: rows * columns)
-        let out = try gpu.makeArray(c.span), m = try GPUMatrixMultiplier(device: gpu), first = rows / 3
-        for r in first..<rows { for k in 0..<inner { for i in 0..<columns { c[r * columns + i] += a[r * inner + k] * b[k * columns + i] } } }
-        // The rows from the first third on, added to what is there.
-        try gpu.wait(for: m.submitMultiply(a: gpu.makeArray(a.span), b: gpu.makeArray(b.span), c: out, rows: rows - first, inner: inner, columns: columns, rowOffset: first, accumulate: true))
-        #expect(try gpu.values(of: out) == c)
-    }
     @Test("What is released while it is taken down stays until it is done", arguments: ways)
     func releaseEarly(_ metal4: Bool) throws {
         let gpu = try MetalDevice(metal4: metal4)

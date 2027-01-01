@@ -97,4 +97,3 @@ try await gpu.perform { work throws(GPUError) in
 - ``GPUScanPipeline``
 - ``GPUMonoid``
 - ``GPUCompactPipeline``
-- ``GPUMatrixMultiplier``
