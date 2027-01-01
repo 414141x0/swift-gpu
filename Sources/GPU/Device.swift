@@ -97,6 +97,11 @@ public protocol GPUCommands {
     mutating func copy(_ texture: GPUTexture, level: Int, layer: Int, to: GPUArray<UInt8>, bytesPerRow: Int) throws(GPUError)
     /// Makes the smaller levels of a texture from its first one.
     mutating func makeLevels(of texture: GPUTexture) throws(GPUError)
+
+    /// The kernel of a shader that was just written down. One that was made of the same shader before is taken again.
+    func kernel(of shader: Shader) throws(GPUError) -> GPUKernel
+    /// Whether shaders are to tell of an index that there isn't.
+    var tellsMistakes: Bool { get }
 }
 /// Takes down what one pass draws.
 public protocol GPUDrawing {
@@ -109,6 +114,9 @@ public protocol GPUDrawing {
 }
 
 extension GPUCommands {
+    public func kernel(of shader: Shader) throws(GPUError) -> GPUKernel { throw .unavailable }
+    public var tellsMistakes: Bool { false }
+
     @inlinable public mutating func run(_ job: borrowing GPUJob) throws(GPUError) { try run(job.kernel, count: job.count, job.arguments) }
     /// Runs a shader `count` times with up to eight arguments.
     @inlinable public mutating func run<A: GPUValue, B: GPUValue, C: GPUValue, D: GPUValue, E: GPUValue, F: GPUValue, G: GPUValue, H: GPUValue>(

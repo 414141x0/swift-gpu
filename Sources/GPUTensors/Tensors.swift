@@ -115,3 +115,13 @@ extension GPUAccess {
     public mutating func reads<T: HostNumber, let rank: Int>(_ t: GPUTensor<T, rank>) { use(t, of: t.array, writes: false) }
     public mutating func writes<T: HostNumber, let rank: Int>(_ t: GPUTensor<T, rank>) { use(t, of: t.array, writes: true) }
 }
+extension GPUThread {
+    public mutating func reads<T: HostNumber, let rank: Int, D: GPUDevice>(_ t: borrowing GPUUniqueTensor<T, rank, D>) -> Tensor<T, rank> { reads(t.tensor) }
+    /// What each thread writes at its own place, if there is one for each number: see ``GPUTensor/times``.
+    public mutating func writes<T: HostNumber, let rank: Int, D: GPUDevice>(_ t: inout GPUUniqueTensor<T, rank, D>) -> OwnTensor<T, rank> { writes(t.tensor) }
+    /// What all threads read and write anywhere.
+    public mutating func shares<T: HostNumber, let rank: Int, D: GPUDevice>(_ t: inout GPUUniqueTensor<T, rank, D>) -> MutableTensor<T, rank> { shares(t.tensor) }
+    public mutating func reads<T: HostNumber, let rank: Int>(_ t: GPUTensor<T, rank>) -> Tensor<T, rank> { use(t, of: t.array, writes: false) }
+    public mutating func writes<T: HostNumber, let rank: Int>(_ t: GPUTensor<T, rank>) -> OwnTensor<T, rank> { use(t, of: t.array, writes: true) }
+    public mutating func shares<T: HostNumber, let rank: Int>(_ t: GPUTensor<T, rank>) -> MutableTensor<T, rank> { use(t, of: t.array, writes: true) }
+}

@@ -88,6 +88,56 @@ import Testing
         #expect(try six.values() == numbers.map { $0 * 6 })
         #expect(try thrice.values()[99] == 297)
     }
+    @Test("A job is written down where it is needed", arguments: [true, false]) func written(_ tells: Bool) async throws {
+        let gpu = try MetalDevice(reportsMistakes: tells), n = 300
+        let numbers = try GPUUniqueArray((0..<n).map { Float($0) }, on: gpu)
+        var twice = try GPUUniqueArray<Float, _>(count: n, on: gpu), sums = try GPUUniqueArray<UInt32, _>(count: 4, on: gpu)
+        func scale(_ x: Float, _ fixed: Int) throws(GPUError) {
+            try gpu.performAndWait { work throws(GPUError) in
+                try work.run(count: n, named: "scale") { t in
+                    let from = t.reads(numbers), to = t.writes(&twice), x = t.value(x)
+                    to[t.own] = from[t.index] * x + float(fixed)
+                }
+                // It waits for the other, because it reads what that one writes.
+                try work.run(count: n) { t in
+                    let from = t.reads(twice), to = t.shares(&sums)
+                    to.atomic(t.index % 4).add(uint(from[t.index]))
+                }
+            }
+        }
+        try gpu.write([0, 0, 0, 0] as [UInt32], to: sums.array)
+        try scale(2, 1)
+        #expect(try twice.values() == (0..<n).map { Float($0) * 2 + 1 })
+        let want = (0..<4).map { k in stride(from: k, to: n, by: 4).reduce(0) { $0 + UInt32($1 * 2 + 1) } }
+        #expect(try sums.values() == want)
+        // Another number that is given makes no other shader, but one that is part of it does.
+        let before = gpu.writtenCount
+        try scale(3, 1)
+        #expect(gpu.writtenCount == before)
+        #expect(try twice.values()[10] == 31)
+        try scale(3, 2)
+        #expect(gpu.writtenCount == before + 1)
+        #expect(try twice.values()[10] == 32)
+        // Thought of once, and done three times.
+        var plan: GPUPlan?
+        for _ in 0..<3 {
+            try await gpu.perform { work throws(GPUError) in
+                if plan == nil {
+                    plan = try work.plan { work throws(GPUError) in
+                        try work.run(count: n) { t in let to = t.shares(&twice); to[t.index] = to[t.index] + 1 }
+                        try work.run(count: 4) { t in let from = t.reads(twice), to = t.writes(&sums); to[t.own] = uint(from[t.index]) }
+                    }
+                }
+                try work.run(plan!)
+            }
+        }
+        #expect(try twice.values()[10] == 35 && sums.values() == [5, 8, 11, 14])
+        #expect(throws: GPUError.self) { try gpu.performAndWait { work throws(GPUError) in _ = try work.plan { work throws(GPUError) in try work.alone { _ throws(GPUError) in } } } }
+        // Threads that read what others write.
+        #expect(throws: GPUError.self) { try gpu.performAndWait { work throws(GPUError) in try work.run(count: n) { t in let from = t.reads(twice), to = t.writes(&twice); to[t.own] = from[t.index + 1] } } }
+        // An index that there isn't.
+        if tells { #expect(throws: GPUError.self) { try gpu.performAndWait { work throws(GPUError) in try work.run(count: n) { t in let from = t.reads(numbers), to = t.writes(&twice); to[t.own] = from[t.index + 1] } } } }
+    }
     @Test("A shader chooses among textures") func dots() throws {
         let gpu = try MetalDevice(), dots = try gpu.makePipeline(Dots.self, target: .rgba8), target = try gpu.makeTexture(width: 16, height: 8, format: .rgba8)
         let pictures = try [SIMD4<UInt8>(255, 0, 0, 255), [0, 255, 0, 255]].map { c in

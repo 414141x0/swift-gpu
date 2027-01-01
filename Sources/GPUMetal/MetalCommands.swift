@@ -4,6 +4,7 @@
 #if canImport(Metal)
 import CMetalBytes
 public import GPU
+public import Shaders
 public import GPULists
 public import Metal
 
@@ -41,6 +42,9 @@ public struct MetalCommands: GPUCommands {
         if !device.hasAddresses { sheet.bind(try device.bound(arguments)) }
         return e
     }
+
+    public func kernel(of shader: Shader) throws(GPUError) -> GPUKernel { try device.kernel(of: shader) }
+    public var tellsMistakes: Bool { device.reportsMistakes }
 
     public mutating func concurrently(_ body: (inout MetalCommands) throws(GPUError) -> Void) throws(GPUError) {
         if sheet.isConcurrent { return try body(&self) }

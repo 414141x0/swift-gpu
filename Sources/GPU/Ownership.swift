@@ -23,6 +23,7 @@ public struct GPUUniqueArray<Element, Device: GPUDevice>: ~Copyable {
 }
 extension GPUUniqueArray where Element: ConvertibleFromBytes & ConvertibleToBytes {
     @inlinable public init(_ values: Span<Element>, on device: Device) throws(GPUError) { self.init(try device.makeArray(values), of: device) }
+    @inlinable public init(_ values: [Element], on device: Device) throws(GPUError) { self.init(try device.makeArray(values), of: device) }
     /// Reads the values where they are, without a copy.
     @inlinable public borrowing func withSpan<Result>(_ body: (Span<Element>) -> Result) throws(GPUError) -> Result {
         device.waitUntilIdle()
@@ -39,6 +40,7 @@ extension GPUUniqueArray where Element: ConvertibleFromBytes & ConvertibleToByte
 
 extension GPUUniqueArray where Element: Storable {
     @_disfavoredOverload @inlinable public init(_ values: Span<Element>, on device: Device) throws(GPUError) { self.init(try device.makeArray(values), of: device) }
+    @_disfavoredOverload @inlinable public init(_ values: [Element], on device: Device) throws(GPUError) { self.init(try device.makeArray(values), of: device) }
     @_disfavoredOverload public borrowing func values() throws(GPUError) -> [Element] { device.waitUntilIdle(); return try device.values(of: array) }
 }
 
@@ -107,6 +109,11 @@ public struct GPUOwnedJob: ~Copyable {
     @inlinable init() {}
     @inlinable mutating func add(_ one: One) { if count < 24 { all[count] = one; count &+= 1 } else { isFull = true } }
 
+    /// Whether one job reads what it writes, each thread while others do.
+    @inlinable var disturbsItself: Bool {
+        for i in 0..<count where all[i].writes { for k in 0..<count where k != i && all[k].disturbs(all[i]) { return true } }
+        return false
+    }
     /// Adds those of one job. Returns whether it has to wait for what is there, which is forgotten then.
     @inlinable mutating func meet(_ job: GPUUses) -> Bool {
         let isFirst = count == 0 && !isFull
@@ -129,6 +136,8 @@ public struct GPUWork<Commands: GPUCommands>: ~Copyable {
     /// For what this can't do. Say `barrier()` where its order matters.
     public var commands: Commands
     @usableFromInline var uses = GPUUses()
+    /// Where jobs go that aren't to be done now.
+    @usableFromInline var planned: GPUPlan? = nil
     @inlinable init(_ commands: Commands) { self.commands = commands }
 
     /// A job of a kernel that was made from a struct. See ``Kernel(group:precise:)``.
@@ -141,10 +150,16 @@ public struct GPUWork<Commands: GPUCommands>: ~Copyable {
     }
     @inlinable mutating func run(_ kernel: GPUKernel, count: GPUCount, _ access: borrowing GPUAccess) throws(GPUError) {
         var all = access.uses
+        if all.disturbsItself { throw .badArguments("A job can't read the same memory that it writes. Where each thread only changes its own, have it share the array.") }
         if case .found(let a) = count { all.add(GPUUses.One(a, writes: false)) }
-        if uses.meet(all) { try commands.barrier() }
-        try commands.run(kernel, count: count, access.arguments)
+        try run(kernel, count: count, access.arguments, all)
     }
+    @inlinable mutating func run(_ kernel: GPUKernel, count: GPUCount, _ arguments: borrowing GPUArguments, _ all: GPUUses) throws(GPUError) {
+        if planned != nil { planned!.jobs.append(GPUPlan.One(kernel: kernel, count: count, arguments: copy arguments, uses: all)); return }
+        if uses.meet(all) { try commands.barrier() }
+        try commands.run(kernel, count: count, arguments)
+    }
+    @inlinable func onlyJobs() throws(GPUError) { if planned != nil { throw .badArguments("Only jobs can be in a plan.") } }
     @inlinable public mutating func run(_ kernel: GPUKernel, count: Int, _ arguments: (inout GPUAccess) -> Void) throws(GPUError) {
         try run(kernel, count: .exactly(SIMD3(count, 1, 1)), arguments)
     }
@@ -152,12 +167,13 @@ public struct GPUWork<Commands: GPUCommands>: ~Copyable {
         try run(kernel, count: .exactly(SIMD3(width, height, 1)), arguments)
     }
     /// Something that waits for everything before it, and that everything after it waits for.
-    @inlinable public mutating func alone(_ body: (inout Commands) throws(GPUError) -> Void) throws(GPUError) { try commands.barrier(); try body(&commands); try commands.barrier(); uses = GPUUses() }
+    @inlinable public mutating func alone(_ body: (inout Commands) throws(GPUError) -> Void) throws(GPUError) { try onlyJobs(); try commands.barrier(); try body(&commands); try commands.barrier(); uses = GPUUses() }
     /// Draws into a texture, after all that was taken down before.
     @inlinable public mutating func draw<D: GPUDevice>(into target: inout GPUUniqueTexture<D>, clearColor: SIMD4<Float>? = nil, _ body: (inout Commands.Drawing) throws(GPUError) -> Void) throws(GPUError) {
         try draw(into: GPUTargets(target.texture, clearColor: clearColor), body)
     }
     @inlinable public mutating func draw(into targets: GPUTargets, _ body: (inout Commands.Drawing) throws(GPUError) -> Void) throws(GPUError) {
+        try onlyJobs()
         // Passes wait by themselves, and so do jobs after them.
         uses = GPUUses()
         try commands.draw(into: targets, body)

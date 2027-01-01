@@ -55,6 +55,9 @@ public final class MetalDevice: GPUDevice {
     let log: (any MTLLogState)?
     private var samplers: [GPUSamplerDescriptor: any MTLSamplerState] = [:]
     private var depthStates: [DepthState: any MTLDepthStencilState] = [:]
+    /// The kernels of shaders that were written down where they were needed, by the key of their program.
+    private var written: (all: [UInt64: [(shader: Shader, kernel: GPUKernel, turn: Int)]], count: Int, turn: Int) = ([:], 0, 0)
+    private static let mostWritten = 2048
     private struct DepthState: Hashable { var depth: GPUDepth, stencil: GPUStencil? }
     private var temporaries = Temporaries()
 
@@ -93,6 +96,8 @@ public final class MetalDevice: GPUDevice {
     /// How long the GPU worked on what was submitted to the first queue and done last, in seconds.
     public var lastDuration: Double { duration(of: .first) }
     public func duration(of queue: GPUQueue) -> Double { Int(queue.id) < lanes.count ? lanes[Int(queue.id)].progress.duration : 0 }
+    /// How many different shaders were written down where they were needed, and have a kernel now.
+    public var writtenCount: Int { written.count }
     /// How many submissions it hasn't finished yet.
     public var behind: Int { lanes.reduce(0) { $0 + Int($1.submitted - $1.progress.done) } }
 
@@ -351,6 +356,32 @@ public final class MetalDevice: GPUDevice {
         do { state = try device.makeComputePipelineState(descriptor: d, options: []).0 } catch { throw .badShader("\(program.names): \(error.localizedDescription)") }
         guard shader.program.group <= state.maxTotalThreadsPerThreadgroup else { throw .badShader("\(program.names): only \(state.maxTotalThreadsPerThreadgroup) threads fit in a group, not \(shader.program.group).") }
         return GPUKernel(id: kernels.insert(Kernel(state, program, group: shader.program.group)), address: k.isForCommands ? metal_number(state.gpuResourceID) : 0)
+    }
+    /// Finds the kernel of a shader, or makes it. Those that nobody has wanted for a long time are forgotten when there are too many.
+    func kernel(of shader: Shader) throws(GPUError) -> GPUKernel {
+        let key = shader.program.key
+        written.turn += 1
+        if let i = written.all[key]?.firstIndex(where: { $0.shader.program.isSame(as: shader.program) }) {
+            written.all[key]![i].turn = written.turn
+            return written.all[key]![i].kernel
+        }
+        let k = try makeKernel(GPUKernelDescriptor(shader))
+        written.all[key, default: []].append((shader, k, written.turn))
+        written.count += 1
+        if written.count > Self.mostWritten { forgetWritten() }
+        return k
+    }
+    private func forgetWritten() {
+        var turns: [Int] = []
+        for (_, l) in written.all { for one in l { turns.append(one.turn) } }
+        turns.sort()
+        let middle = turns[turns.count / 2]
+        for (key, l) in written.all {
+            let left = l.filter { $0.turn >= middle }
+            for one in l where one.turn < middle { if let k = kernels.remove(one.kernel.id) { drop(k.state) } }
+            written.all[key] = left.isEmpty ? nil : left
+        }
+        written.count = written.all.reduce(0) { $0 + $1.value.count }
     }
     public func makeFunctions<Given: Parts, Result: ShaderValue>(_ all: [ShaderFunction<Given, Result>], for kernel: GPUKernel) throws(GPUError) -> GPUFunctions<Given, Result> {
         let k = try kernels.find(kernel.id), d = MTLVisibleFunctionTableDescriptor()

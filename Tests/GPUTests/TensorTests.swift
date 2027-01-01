@@ -55,6 +55,10 @@ import Testing
             try work.run(turned(count: c.tensor, from: b, to: &c, add: 1))
         }
         #expect(try c.values() == numbers.map { $0 + 2 })
+        try await gpu.perform { work throws(GPUError) in
+            try work.run(count: b.tensor) { t in let from = t.reads(c), to = t.writes(&b); to[t.own] = from[t.index, t.position.y] * 10 }
+        }
+        #expect(try b.values() == [20, 60, 100, 30, 70, 110, 40, 80, 120, 50, 90, 130])
         let s = try gpu.makeTensor((0..<24).map { Int16($0) }, [2, 3, 4]), out = try gpu.makeTensor(of: Int32.self, [2])
         try await gpu.run(sums(count: 2, from: s, to: out))
         #expect(try gpu.values(of: out.array) == [66, 210])
