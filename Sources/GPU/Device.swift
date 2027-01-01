@@ -163,6 +163,9 @@ extension GPUDevice {
     /// Records work, hands it over and returns at once. It runs after everything that was submitted this way before, and sees all that it has written.
     @discardableResult
     @inlinable public func submit(_ record: (inout Commands) throws(GPUError) -> Void) throws(GPUError) -> GPUTicket { try submit(on: .first, after: [], record) }
+    /// Work that waits only for what is in the same queue.
+    @discardableResult
+    @inlinable public func submit(on queue: GPUQueue, _ record: (inout Commands) throws(GPUError) -> Void) throws(GPUError) -> GPUTicket { try submit(on: queue, after: [], record) }
     /// Passes in this order.
     @discardableResult
     public func submit(_ passes: [GPUPass]) throws(GPUError) -> GPUTicket { try submit { c throws(GPUError) in for p in passes { try c.draw(p) } } }

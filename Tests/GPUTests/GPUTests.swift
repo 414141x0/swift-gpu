@@ -294,7 +294,7 @@ struct MetalTests {
         var overtook = false
         for _ in 0..<20 where !overtook {
             let long = try gpu.submit { k throws(GPUError) in for _ in 0..<40 { try k.run(slow, count: n, ones, c) } }
-            try gpu.wait(for: gpu.submit(on: second, after: []) { k throws(GPUError) in try k.run(slow, count: 8, ones, out) })
+            try gpu.wait(for: gpu.submit(on: second) { k throws(GPUError) in try k.run(slow, count: 8, ones, out) })
             overtook = gpu.behind == 1
             try gpu.wait(for: long)
         }

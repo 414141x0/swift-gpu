@@ -51,7 +51,9 @@ try gpu.submit { c throws(GPUError) in
 Give memory an owner. What a job reads and writes is in the types of its shader, so the order follows, and so does what may run at the same time:
 
 ```swift
+let picture = try GPUUniqueArray(pixels.span, on: gpu)
 var smooth = try GPUUniqueArray<Float, _>(count: n, on: gpu), light = try GPUUniqueArray<Float, _>(count: n, on: gpu)
+var result = try GPUUniqueArray<Float, _>(count: n, on: gpu)
 
 try await gpu.perform { work throws(GPUError) in
     try work.run(blur(count: n, from: picture, to: &smooth))

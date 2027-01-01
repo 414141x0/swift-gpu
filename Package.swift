@@ -11,7 +11,7 @@ let package = Package(
         .library(name: "GPU", targets: ["GPU"]),
         .library(name: "GPUMetal", targets: ["GPUMetal"]),
     ],
-    dependencies: [.package(path: "../swift-shaders"), .package(url: "https://github.com/414141x0/swift-sync", from: "0.2.1")],
+    dependencies: [.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.1.0")), .package(url: "https://github.com/414141x0/swift-sync", from: "0.2.1")],
     targets: [
         .target(name: "GPU", dependencies: [.product(name: "Shaders", package: "swift-shaders"), .product(name: "ShaderIR", package: "swift-shaders"), .product(name: "ShaderDialect", package: "swift-shaders")], swiftSettings: settings),
         // The header says how large everything is, so that Swift needs no pointers.
