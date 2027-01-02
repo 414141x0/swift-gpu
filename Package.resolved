@@ -1,5 +1,5 @@
 {
-  "originHash" : "53ebe2c3644c5cc5bdc83f49b60b4abf31b5a582d83d8df3d89beffb207bbef6",
+  "originHash" : "d028a186a923ebd715632dc9a3b9331ebdcca70e43e556893aee0a5dbb5b0272",
   "pins" : [
     {
       "identity" : "swift-parallel",
@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/414141x0/swift-simd.git",
       "state" : {
-        "revision" : "e337c7545573ab626ee488223d027cf2d0797b7c",
-        "version" : "0.6.4"
+        "revision" : "ea9267fd4d3b165bbad1e6fd8c4c60ecbaf79c1c",
+        "version" : "0.7.0"
       }
     },
     {

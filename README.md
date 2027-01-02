@@ -333,7 +333,7 @@ In simulators there is no Metal 4 and there are no rays, and shaders can't find 
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.4"))
+.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.5"))
 .package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.4"))
 ```
 
