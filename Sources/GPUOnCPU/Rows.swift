@@ -191,7 +191,7 @@ private struct Sixteen {
         let low = vcvtq_f16_u16(vmovl_u8(vget_low_u8(x))), high = vcvtq_f16_u16(vmovl_high_u8(x))
         return Sixteen(vfmlalq_low_f16(a, low, p), vfmlalq_high_f16(b, low, p), vfmlalq_low_f16(c, high, q), vfmlalq_high_f16(d, high, q))
         #else
-        // All iPhones that this system runs on have that instruction, but the compiler counts on less.
+        // For devices other than a Mac the compiler counts on a processor that may not have that instruction.
         return adding(Sixteen(x), Sixteen(vcvt_f32_f16(vget_low_f16(p)), vcvt_high_f32_f16(p), vcvt_f32_f16(vget_low_f16(q)), vcvt_high_f32_f16(q)))
         #endif
     }
