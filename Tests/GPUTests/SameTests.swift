@@ -60,7 +60,7 @@ struct SameTests {
             let from = p.reads(float.self), to = p.writes(float.self, each: 20), at = p.index * 4
             let a = Value<S>(from[at]), b = Value<S>(from[at + 1]), c = Value<S>(from[at + 2])
             var all: [Value<S>] = [a + b, a - b, a * b, a / b, a * b + c, c - a * b, min(a, b), max(a, b), abs(a), floor(a), ceil(a), fract(a)]
-            all += [sqrt(abs(a)), sin(c), exp(c), log(abs(a) + 1), pow(abs(b) + 0.5, c), tanh(c), select(a < b, a, c), Value<S>(int(a))]
+            all += [sqrt(abs(a)), precisely { sin(c) }, exp(c), log(abs(a) + 1), pow(abs(b) + 0.5, c), tanh(c), select(a < b, a, c), Value<S>(int(a))]
             for (k, x) in all.enumerated() { to[p.own, uint(k)] = float(x) }
         }
         let all = try results(of: shader, count: Self.n, each: 20 * Self.n, reads: [Self.fractions.map(\.bitPattern)])

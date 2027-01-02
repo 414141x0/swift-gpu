@@ -134,10 +134,13 @@ public final class MetalDevice: GPUDevice {
     }
     private func forget(_ object: any MTLAllocation) { resident?.removeAllocation(object); isNew = true }
     private static func abilities(of device: any MTLDevice, isMetal4: Bool, hasAddresses: Bool, prefersSums: Bool?) -> GPUAbilities {
-        var all: GPUAbilities = .pictures
-        if isMetal4, device.supportsRaytracing { all.insert(.rays) }
+        var all: GPUAbilities = [.pictures, .overlap]
+        // Older families follow rays too, but can't build scenes from addresses, and know no functions in buffers.
+        if isMetal4, device.supportsRaytracing, device.supportsFamily(.apple9) { all.insert(.rays) }
         if device.supportsRasterizationRateMap(layerCount: 1) { all.insert(.rates) }
         if hasAddresses { all.insert(.lists) }
+        if device.supports32BitFloatFiltering { all.insert(.smoothFloats) }
+        if hasAddresses, device.supportsFamily(.apple9) { all.insert(.foundMeshes) }
         if device.supportsFamily(.apple10) { all.formUnion([.extremes, .corners]) }
         if device.supportsFamily(.apple11) { all.insert(.waiting) }
         // Simulators don't know tensors.
@@ -242,6 +245,16 @@ public final class MetalDevice: GPUDevice {
 
     public func makeTexture(_ descriptor: GPUTextureDescriptor) throws(GPUError) -> GPUTexture {
         guard let made = device.makeTexture(descriptor: describe(descriptor)) else { throw .outOfMemory }
+        return add(made, descriptor.format)
+    }
+    public var rowAlignment: Int { device.minimumLinearTextureAlignment(for: .rgba32Float) }
+    public func makeTexture(_ descriptor: GPUTextureDescriptor, in array: GPUArray<UInt8>, bytesPerRow: Int) throws(GPUError) -> GPUTexture {
+        let d = describe(descriptor), apart = rowAlignment, place = try place(array)
+        guard d.textureType == .type2D, d.mipmapLevelCount == 1, !descriptor.format.isDepth else { throw .badArguments("Only flat textures with one level lie in an array.") }
+        guard bytesPerRow >= d.width * descriptor.format.bytesPerPixel, bytesPerRow % apart == 0, place.offset % apart == 0 else { throw .badArguments("A row has \(bytesPerRow) bytes, and needs \(d.width * descriptor.format.bytesPerPixel), or the next multiple of \(apart).") }
+        guard (d.height - 1) * bytesPerRow + d.width * descriptor.format.bytesPerPixel <= array.count else { throw .badArguments("The array has \(array.count) bytes, which is too little for \(d.height) rows.") }
+        d.storageMode = place.buffer.storageMode
+        guard let made = place.buffer.makeTexture(descriptor: d, offset: place.offset, bytesPerRow: bytesPerRow) else { throw .badHandle }
         return add(made, descriptor.format)
     }
     private func describe(_ t: GPUTextureDescriptor) -> MTLTextureDescriptor {
@@ -394,6 +407,7 @@ public final class MetalDevice: GPUDevice {
         let state: any MTLRenderPipelineState
         switch p.corners {
         case .mesh(let mesh, let object):
+            guard !p.isForCommands || abilities.contains(.foundMeshes) else { throw .unavailable }
             let d = MTLMeshRenderPipelineDescriptor()
             if let object { d.objectFunction = all[0].main; if let l = Self.linked(all[0]) { d.objectLinkedFunctions = l }; d.maxTotalThreadsPerObjectThreadgroup = max(object.program.group, 1); d.payloadMemoryLength = object.program.payloadBytes }
             let makes = all[object == nil ? 0 : 1]
@@ -555,9 +569,11 @@ extension MetalDevice: GPUListDevice {
     public func makeList<Kind: CommandKind>(of kind: Kind.Type, count: Int) throws(GPUError) -> GPUList<Kind> {
         guard hasAddresses else { throw .unavailable }
         let d = MTLIndirectCommandBufferDescriptor()
-        d.commandTypes = Kind.detail == 0 ? [.draw, .drawIndexed, .drawMeshThreadgroups] : [.concurrentDispatch, .concurrentDispatchThreads]
+        let hasMeshes = Kind.detail == 0 && abilities.contains(.foundMeshes)
+        d.commandTypes = hasMeshes ? [.draw, .drawIndexed, .drawMeshThreadgroups] : Kind.detail == 0 ? [.draw, .drawIndexed] : [.concurrentDispatch, .concurrentDispatchThreads]
         d.inheritBuffers = false; d.inheritPipelineState = false; d.supportRayTracing = device.supportsRaytracing
-        d.maxVertexBufferBindCount = 1; d.maxFragmentBufferBindCount = 1; d.maxObjectBufferBindCount = 1; d.maxMeshBufferBindCount = 1; d.maxKernelBufferBindCount = 1
+        d.maxVertexBufferBindCount = 1; d.maxFragmentBufferBindCount = 1; d.maxKernelBufferBindCount = 1
+        if hasMeshes { d.maxObjectBufferBindCount = 1; d.maxMeshBufferBindCount = 1 }
         guard count > 0, let list = device.makeIndirectCommandBuffer(descriptor: d, maxCommandCount: count, options: [.storageModePrivate, .hazardTrackingModeUntracked]) else { throw .outOfMemory }
         keep(list)
         return GPUList(id: lists.insert(list), address: metal_number(list.gpuResourceID), count: count)

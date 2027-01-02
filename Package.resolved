@@ -1,5 +1,5 @@
 {
-  "originHash" : "d028a186a923ebd715632dc9a3b9331ebdcca70e43e556893aee0a5dbb5b0272",
+  "originHash" : "44dbd290bb4b53bbfebb22d12bf43320ac46cb856801dd99fdace575007bc127",
   "pins" : [
     {
       "identity" : "swift-parallel",
@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/414141x0/swift-shaders.git",
       "state" : {
-        "revision" : "70b47a85ce4d2880937022899495b26179175085",
-        "version" : "0.2.4"
+        "revision" : "cc99554bb6fd63d9dd448e6f0ebb48bb8f7c59cf",
+        "version" : "0.2.5"
       }
     },
     {
@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/414141x0/swift-simd.git",
       "state" : {
-        "revision" : "ea9267fd4d3b165bbad1e6fd8c4c60ecbaf79c1c",
-        "version" : "0.7.0"
+        "revision" : "2256f143fcea34b8e734e441c24a8390c76a8c84",
+        "version" : "0.8.0"
       }
     },
     {

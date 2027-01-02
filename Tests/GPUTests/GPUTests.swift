@@ -125,29 +125,30 @@ struct ArrayTests {
     }
 
     /// Running totals in one job: each group waits until the one before says what it has.
-    static let chain = Shader.kernel("chain", group: 32) { p in
+    /// Each group waits for the one before, but not for ever: where nobody promises that the others go on, a system may end work that takes too long, and that of everybody else with it.
+    static func chain(rounds most: Int) -> Shader { .kernel("chain", group: 32) { p in
         let numbers = p.reads(uint.self), totals = p.shares(uint.self), ours = SIMDGroup.sum(numbers[p.index])
         If(p.indexInGroup == 0) {
             @Local var before: uint = 1
             If(p.group.x > 0) {
                 @Local var rounds: uint = 0
-                Repeat({ before = totals.atomic(p.group.x - 1).load(); rounds += 1 }, while: before & 1 == 0 && rounds < 1 << 24)
+                Repeat({ before = totals.atomic(p.group.x - 1).load(); rounds += 1 }, while: before & 1 == 0 && rounds < uint(UInt32(most)))
             }
             // The lowest bit says that it is there. Whoever has waited in vain says so, and then nobody behind it waits.
             totals.atomic(p.group.x).store(select(before & 1 == 0 || before == uint(UInt32.max), uint(UInt32.max), (before + ours * 2) | 1))
         }
-    }
+    } }
     @Test("Groups wait for each other", arguments: Way.allCases, [GPUKernelDescriptor.Waiting.unknown, .seldom, .often])
     func waiting(_ way: Way, _ how: GPUKernelDescriptor.Waiting) throws { try waiting(on: way.device(), how) }
     private func waiting(on gpu: some GPUDevice, _ waiting: GPUKernelDescriptor.Waiting) throws {
-        let groups = 5000, numbers = (0..<groups * 32).map { UInt32($0 % 7) }, totals = try gpu.makeArray([UInt32](repeating: 0, count: groups).span)
-        var k = GPUKernelDescriptor(Self.chain)
+        let isSure = gpu.abilities.contains(.waiting), groups = isSure ? 5000 : 500, numbers = (0..<groups * 32).map { UInt32($0 % 7) }, totals = try gpu.makeArray([UInt32](repeating: 0, count: groups).span)
+        var k = GPUKernelDescriptor(Self.chain(rounds: isSure ? 1 << 24 : 1 << 10))
         k.waiting = waiting
         let kernel = try gpu.makeKernel(k), x = try gpu.makeArray(numbers.span)
         try gpu.wait(for: gpu.submit { c throws(GPUError) in try c.run(kernel, count: numbers.count, x, totals) })
         var sum: UInt32 = 0
         let right = (0..<groups).map { g in for i in 0..<32 { sum += numbers[g * 32 + i] }; return sum * 2 + 1 }, found = try gpu.values(of: totals)
-        if gpu.abilities.contains(.waiting) { #expect(found == right) } else { #expect(zip(found, right).allSatisfy { $0 == $1 || $0 == .max }) }
+        if isSure { #expect(found == right) } else { #expect(zip(found, right).allSatisfy { $0 == $1 || $0 == .max }) }
     }
     @Test("It says what it can do", arguments: Way.allCases)
     func abilities(_ way: Way) throws { try abilities(on: way.device()) }
@@ -181,17 +182,21 @@ struct ArrayTests {
         let numbers = (0..<100).map { Float($0) }, all = try gpu.makeArray(numbers.span)
         let shelves = Self.words(all[10..<20].stored, 1) + Self.words(all[40..<43].stored, 2) + Self.words(StoredArray(address: 0, count: 0), 3)
         let shader = Shader.kernel("sums") { p in
-            let shelf = p.reads(of: Shelf.self)[p.index], books = shelf.books, pairs = books.bound(to: SIMD2<Float>.self), out = p.writes(float4.self)
+            let shelf = p.reads(of: Shelf.self)[p.index], books = shelf.books, pairs = books.bound(to: SIMD2<Float>.self), out = p.shares(float4.self)
             @Local var sum: float = 0
             For(0..<books.count) { sum += books[$0] }
-            out[p.own] = float4(sum, books[1000], float(shelf.number) + shelf.name.y, pairs.from(1)[1].x + float(pairs.count) * 1000)
+            out[p.index] = float4(sum, books[1000], float(shelf.number) + shelf.name.y, pairs.from(1)[1].x + float(pairs.count) * 1000)
+            // Larger than what says that there is none, and arrays in structs that aren't there. Of an array of numbers nobody may take them for addresses.
+            let wide = books.bound(to: SIMD4<Float>.self), shelves = books.bound(to: Shelf.self)
+            If(books.count == 0) { out[p.index + 3] = float4(wide[7].w, shelves[3].name.y, shelves[3].books[5], float(shelves[3].books.count)) }
         }
-        let out = try gpu.makeArray(of: SIMD4<Float>.self, count: 3), kernel = try gpu.makeKernel(shader)
+        let out = try gpu.makeArray([SIMD4<Float>](repeating: .one, count: 6)), kernel = try gpu.makeKernel(shader)
         let words = try gpu.makeArray(shelves.span), from = words.bound(to: Shelf.self)
         try gpu.wait(for: gpu.submit { c throws(GPUError) in try c.run(kernel, count: 3, from, out) })
         let found = try gpu.values(of: out, repeating: .zero)
         #expect(found[0] == [145, 19, 3, 5014] && found[1] == [123, 42, 6, 1040])
-        #expect(found[2] == [0, 0, 9, 0])
+        #expect(found[2] == [0, 0, 9, 0] && found[5] == .zero)
+        #expect(all[10..<10].stored.address == 0)
     }
 
     static let far = Shader.kernel("far") { p in let from = p.reads(float.self), to = p.shares(float.self), by = p.value(uint.self); to[p.index + by] = from[p.index + by] + 1 }

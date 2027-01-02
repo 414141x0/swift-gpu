@@ -87,7 +87,7 @@ import Testing
     }
 }
 
-@Suite("Rays") struct RayTests {
+@Suite("Rays", .enabled(if: (try? MetalDevice())?.abilities.contains(.rays) == true, "this GPU has none")) struct RayTests {
     /// Two triangles that are a square from 0 to 1.
     static let square: [SIMD3<Float>] = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]]
 

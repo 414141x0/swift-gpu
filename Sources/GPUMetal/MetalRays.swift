@@ -43,7 +43,7 @@ extension MetalDevice: GPURayDevice {
         try add(describe(instances, nil, use), [], use)
     }
     private func add<Level: RayLevel>(_ d: MTL4AccelerationStructureDescriptor, _ lists: [GPUArray<UInt64>], _ use: GPURayUse) throws(GPUError) -> GPURayTarget<Level> {
-        guard isMetal4, device.supportsRaytracing else { throw .unavailable }
+        guard abilities.contains(.rays) else { throw .unavailable }
         return try add(device.accelerationStructureSizes(descriptor: d).accelerationStructureSize, d, lists, use)
     }
     private func add<Level: RayLevel>(_ size: Int, _ d: MTL4AccelerationStructureDescriptor?, _ lists: [GPUArray<UInt64>], _ use: GPURayUse) throws(GPUError) -> GPURayTarget<Level> {

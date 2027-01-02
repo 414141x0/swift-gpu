@@ -145,6 +145,31 @@ let picture = GPUTensor(light, shape: [height, width], strides: [row, 1]) // and
 
 What a job writes into the second one is in the surface, for everybody who has it. While a job works on it, nobody else should.
 
+**Pictures in arrays.** A texture keeps its pixels in an order of its own, so somebody has to put them there. For a film this is most of the work. A flat texture can also lie in an array, row after row, and then what is written into the array is the picture:
+
+```swift
+let rows = try gpu.makeArray(of: UInt8.self, count: step * height)        // step: a multiple of gpu.rowAlignment
+let frame = try gpu.makeTexture(descriptor, in: rows, bytesPerRow: step)
+```
+
+A frame of 4K gets there in 0.15 ms and not in 0.9, and the GPU draws from it as quickly. What stays for long and is drawn smaller, such as photos, is still better off with a texture of its own, as only that has smaller levels.
+
+**Taking turns.** Something that is made of its last state, step after step, needs no new memory and no copies. Make it twice, and let them change places:
+
+```swift
+var now = try GPUUniqueArray(pixels.span, on: gpu), next = try GPUUniqueArray<Float, _>(count: n, on: gpu)
+
+try await gpu.perform { work throws(GPUError) in
+    for _ in 0..<steps { try work.run(blur(count: n, from: now, to: &next)); swap(&now, &next) }
+}
+```
+
+Each step waits for the one before, as it reads what that has written. What nobody but the next step needs never leaves the GPU. And what the program wants to know needn't be copied: `gpu.withContents(of: array[i..<j]) { … }` looks at just that, where it lies.
+
+**In another program.** A surface can belong to several programs at once. Hand it over by XPC or a Mach port. Its number alone isn't enough: another program only finds surfaces by number that were made for everybody, which is no longer meant to be done, as then everybody can read them.
+
+**Together with the processor.** Memory is the same for both, so each can do a part of a job at the same time. Where `abilities` has `.overlap`, the GPU works while the program goes on. Give each rows of its own that begin at multiples of 128 bytes, and never let both write into the same ones. [swift-tensors](https://github.com/414141x0/swift-tensors) solves large equations that way.
+
 ## Pictures
 
 ```swift
@@ -296,7 +321,9 @@ let shadows = gpu.abilities.contains(.rays) ? byRays : byMaps
 
 From the Apple 10 family on, each core has a unit for matrices. `.fastSums` says so, and [swift-tensors](https://github.com/414141x0/swift-tensors) uses it by itself. `MetalDevice(prefersSums: true)` takes the same ways on a GPU without such units, so you can test them on any.
 
-If groups of a kernel wait for each other, say how often, with `waiting` in its description. Then the GPU can tune for that. But only where `abilities` has `.waiting` is it sure that the others go on meanwhile.
+If groups of a kernel wait for each other, say how often, with `waiting` in its description. Then the GPU can tune for that. But only where `abilities` has `.waiting` is it sure that the others go on meanwhile. Where it doesn't, let nobody wait for ever: an iPhone ends work that takes too long, and what others had running with it.
+
+GPUs before the Apple 9 family, which began with M3 and A17 Pro, build no scenes for rays (`.rays`), draw no meshes from lists of commands (`.foundMeshes`), and take the nearest pixel of a texture with 32 bits for each colour instead of mixing some (`.smoothFloats`). M1 and M2 do mix them.
 
 ## Looking for mistakes
 
@@ -324,7 +351,7 @@ So use it for what ends up on the screen anyway, and for a lot of work on many m
 
 Metal 4 is used wherever it is there (`isMetal4`). It takes down jobs that run at the same time a little faster than Metal did before, and jobs that wait for each other a little slower, because each wait is a call of its own. `MetalDevice(metal4: false)` is the other way.
 
-All tests pass on an M4 Pro and on an iPhone with an A19 Pro.
+All tests pass on an M4 Pro and on iPhones with an A19 Pro and an A14. Where an older GPU lacks something, its `abilities` say so.
 
 Networks that are Core ML packages run on the same GPU, but not through this package. Textures of which only parts are in memory can't be made here yet, though shaders can read them.
 
@@ -333,8 +360,8 @@ In simulators there is no Metal 4 and there are no rays, and shaders can't find 
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.5"))
-.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.4"))
+.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.6"))
+.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.5"))
 ```
 
 and `.product(name: "GPU", package: "swift-gpu")`, `"GPUMetal"`, and `"Shaders"` and `"ShaderDialect"` from swift-shaders to the target. Needs Swift 6.4 and macOS, iOS, tvOS or visionOS 27. `Tools/audit.sh` compiles all but `GPUMetal` as Embedded Swift, and makes sure that what must not compile doesn't.

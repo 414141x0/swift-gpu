@@ -35,7 +35,7 @@ public struct GPUArray<Element>: Hashable, BitwiseCopyable, Sendable {
         return Self(id: id, byteOffset: byteOffset &+ r.lowerBound &* MemoryLayout<Element>.stride, pointer: pointer + r.lowerBound, count: r.count)
     }
     /// Where it is, to be kept in another array or in a struct. A shader that finds it there reads it as it would read an argument, and never leaves it.
-    @inlinable public var stored: StoredArray<Element> { StoredArray(address: pointer.rawValue, count: UInt32(truncatingIfNeeded: min(count, Int(UInt32.max)))) }
+    @inlinable public var stored: StoredArray<Element> { StoredArray(address: count == 0 ? 0 : pointer.rawValue, count: UInt32(truncatingIfNeeded: min(count, Int(UInt32.max)))) }
     /// The same memory, as values of another type. What is left over at the end is left out.
     @inlinable public func bound<T>(to type: T.Type) -> GPUArray<T> {
         GPUArray<T>(id: id, byteOffset: byteOffset, pointer: pointer.bound(to: T.self), count: byteCount / MemoryLayout<T>.stride)

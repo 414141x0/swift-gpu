@@ -16,8 +16,8 @@ let package = Package(
         .library(name: "GPUOnCPU", targets: ["GPUOnCPU"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.4")), .package(url: "https://github.com/414141x0/swift-sync.git", .upToNextMinor(from: "0.2.2")),
-        .package(url: "https://github.com/414141x0/swift-parallel.git", .upToNextMinor(from: "0.2.2")), .package(url: "https://github.com/414141x0/swift-simd.git", .upToNextMinor(from: "0.7.0")),
+        .package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.5")), .package(url: "https://github.com/414141x0/swift-sync.git", .upToNextMinor(from: "0.2.2")),
+        .package(url: "https://github.com/414141x0/swift-parallel.git", .upToNextMinor(from: "0.2.2")), .package(url: "https://github.com/414141x0/swift-simd.git", .upToNextMinor(from: "0.8.0")),
     ],
     targets: [
         .target(name: "GPU", dependencies: [.product(name: "Shaders", package: "swift-shaders"), .product(name: "ShaderIR", package: "swift-shaders"), .product(name: "ShaderDialect", package: "swift-shaders")], swiftSettings: settings),

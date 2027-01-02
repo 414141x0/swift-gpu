@@ -50,6 +50,40 @@ struct PictureTests {
             out[t.own] = float4(drawn.xy - place, map.asDrawn(place) - float2(at) - 0.5) * float(isInside)
         }
     }
+    /// What a picture has between its pixels.
+    @Kernel struct Between {
+        let picture: Texture<Float>, how: Sampler, out: Writes<Float>, size: uint2
+        func body(_ t: KernelInputs) { out[t.own] = picture.sample(float2(uint2(t.index % size.x, t.index / size.x)) / float2(size), how, level: 0).x * 255 }
+    }
+    @Test("An array is a picture", arguments: ways) func arrays(_ metal4: Bool) async throws {
+        let gpu = try MetalDevice(metal4: metal4), (width, height, row) = (19, 6, 32), all = try gpu.makeArray(of: UInt8.self, count: 16 + row * height), bytes = all[16...]
+        let seen = try gpu.makeTexture(GPUTextureDescriptor(width: width, height: height, format: .r8), in: bytes, bytesPerRow: row)
+        let between = try gpu.makeKernel(Between.self), how = try gpu.makeSampler(GPUSamplerDescriptor()), out = try gpu.makeArray(of: Float.self, count: width * height)
+        for turn in 0..<2 {
+            // The second time only the numbers change, and the picture is the same one.
+            func value(_ x: Int, _ y: Int) -> Int { turn == 0 ? x * 5 + y * 20 : 200 - x * 7 - y * 10 }
+            try gpu.withContents(of: bytes) { for y in 0..<height { for x in 0..<row { $0[y * row + x] = x < width ? UInt8(value(x, y)) : 255 } } }
+            try await gpu.finish(gpu.submit { c throws(GPUError) in try c.run(between(count: width * height, picture: seen, how: how, out: out, size: [UInt32(width), UInt32(height)])) })
+            let found = try gpu.values(of: out)
+            for y in 0..<height { for x in 0..<width {
+                // The corner of a pixel is between it and those before.
+                let (a, b) = (max(x - 1, 0), max(y - 1, 0)), expected = Float(value(a, b) + value(x, b) + value(a, y) + value(x, y)) / 4
+                #expect(abs(found[y * width + x] - expected) < 0.6)
+            } }
+        }
+        #expect(try gpu.pixels(of: seen)[0..<2] == [200, 193])
+        // A row that is too short, one that begins at an odd place, and one row too many.
+        for (w, h, at, row) in [(33, 2, 0, 32), (19, 2, 0, 24), (19, 2, 3, 32), (19, 8, 0, 32)] {
+            #expect(throws: GPUError.self) { try gpu.makeTexture(GPUTextureDescriptor(width: w, height: h, format: .r8), in: all[at...], bytesPerRow: row) }
+        }
+        // Rows that lie closer together than in the array.
+        let close = (0..<7 * 3).map { UInt8($0) }
+        try gpu.write(close.span.bytes, bytesPerRow: 7, to: bytes, bytesPerRow: row)
+        #expect(try gpu.withContents(of: bytes) { [$0[0], $0[6], $0[row], $0[2 * row + 6]] } == [0, 6, 7, 20])
+        // Who gives the picture back keeps the array.
+        gpu.release(seen)
+        #expect(try gpu.withContents(of: bytes) { $0[1] } == 1)
+    }
     /// Paints where in the picture each pixel is.
     @Drawing struct Where {
         let size: float2
@@ -208,9 +242,9 @@ struct PictureTests {
                 Self.square(out, p.indexInGroup, left: width * float(p.group.x) - 1, width: width, triangles: isWhole ? 2 : 1)
             }
             let pipeline = try gpu.makePipeline(GPUPipelineDescriptor(mesh: squares, fragment: .fragment("color") { _ in float(light) }, targets: [.r8])), target = try gpu.makeTexture(width: 8, height: 8, format: .r8)
-            // Three of four squares, as many as an array on the GPU says.
+            // Three of four squares, as many as an array on the GPU says, if it can look there.
             let count = try gpu.makeArray(([3, 1, 1] as [UInt32]).span)
-            let out = try gpu.render([GPUDraw(pipeline, count: .found(count), GPUArguments(SIMD2<Float>(0.5, 0)))], to: target, clearColor: .zero)
+            let out = try gpu.render([GPUDraw(pipeline, count: gpu.abilities.contains(.foundMeshes) ? .found(count) : .exactly([3, 1, 1]), GPUArguments(SIMD2<Float>(0.5, 0)))], to: target, clearColor: .zero)
             let n = out.count { $0 == UInt8((light * 255).rounded()) }
             #expect(isWhole ? n == 48 : (18...30).contains(n))
             #expect(out[7] == 0)

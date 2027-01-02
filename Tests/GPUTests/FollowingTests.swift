@@ -156,7 +156,8 @@ struct FollowingTests {
         }
         let (sum, change) = try run(0, follows: true), h: Float = 1 / 64, found = try (run(h, follows: false).0 - run(-h, follows: false).0) / (2 * h)
         #expect(try abs(sum - run(0, follows: false).0) < 1e-3 * abs(sum))
-        #expect(abs(change - found) < 0.05 * abs(found), "\(change), and not \(found)")
+        // Where nobody mixes such pixels, a small step to the side changes nothing at all.
+        if gpu.abilities.contains(.smoothFloats) { #expect(abs(change - found) < 0.05 * abs(found), "\(change), and not \(found)") }
         // Nobody would know of its changes.
         let (a, b) = try (picture(start), picture(zero)), v = try picture(along)
         #expect(throws: GPUError.self) {

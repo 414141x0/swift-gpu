@@ -35,6 +35,14 @@ public protocol GPUDevice: AnyObject {
     // MARK: Pictures
 
     func makeTexture(_ descriptor: GPUTextureDescriptor) throws(GPUError) -> GPUTexture
+    /// A flat texture whose pixels are the bytes of an array, row after row. Nothing is copied: whoever changes the array changes the picture.
+    ///
+    /// It is for what changes all the time, such as a film: to write into it takes the processor a sixth of the time, and to draw from it the GPU is as quick as from a texture of its own. A job that writes the array and one that reads the picture don't
+    /// know of each other, so put a `barrier()` between them.
+    /// - Parameter bytesPerRow: How far one row is from the next: a multiple of ``rowAlignment``, and the array begins at one.
+    func makeTexture(_ descriptor: GPUTextureDescriptor, in array: GPUArray<UInt8>, bytesPerRow: Int) throws(GPUError) -> GPUTexture
+    /// What the bytes of a row are a multiple of, if an array is to be a picture: 16, and 256 in simulators.
+    var rowAlignment: Int { get }
     /// Replaces part of a texture with rows of pixels that start `bytesPerRow` apart.
     func write(_ pixels: RawSpan, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError)
     /// All pixels, row by row. Wait for what draws them first.
@@ -218,6 +226,13 @@ extension GPUDevice {
 
     @inlinable public func write(_ pixels: Span<UInt8>, bytesPerRow: Int, to texture: GPUTexture, x: Int, y: Int, width: Int, height: Int) throws(GPUError) {
         try write(pixels.bytes, bytesPerRow: bytesPerRow, to: texture, x: x, y: y, width: width, height: height)
+    }
+
+    /// Copies rows of bytes into an array, in which they may lie closer together or farther apart. If they don't, all go at once.
+    public func write(_ rows: RawSpan, bytesPerRow: Int, to array: GPUArray<UInt8>, bytesPerRow step: Int) throws(GPUError) {
+        if bytesPerRow == step { return try write(rows, to: array) }
+        precondition(bytesPerRow > 0 && step > 0, "there is something in a row")
+        for (r, from) in stride(from: 0, to: rows.byteCount, by: bytesPerRow).enumerated() { try write(rows.extracting(from..<min(from + min(bytesPerRow, step), rows.byteCount)), to: array[(r * step)...]) }
     }
 
     /// - Parameter isWritable: Whether kernels write into it. The GPU then keeps it in a way that takes a little longer to read.

@@ -137,7 +137,9 @@ public struct MetalDrawing: GPUDrawing {
         if let mesh = pipeline.mesh {
             switch draw.count {
             case .exactly(let n): encoder.drawMeshThreadgroups(MTLSize(width: n.x, height: n.y, depth: n.z), threadsPerObjectThreadgroup: mesh.object, threadsPerMeshThreadgroup: mesh.threads)
-            case .found(let a): sheet.drawMesh(as: try found(a, 3), object: mesh.object, mesh: mesh.threads)
+            case .found(let a):
+                guard device.abilities.contains(.foundMeshes) else { throw .unavailable }
+                sheet.drawMesh(as: try found(a, 3), object: mesh.object, mesh: mesh.threads)
             }
             return
         }

@@ -64,7 +64,7 @@ public struct GPUSamplerDescriptor: Hashable, Sendable {
     public enum Filter: UInt8, Sendable { case nearest, linear }
     /// What is outside of the picture.
     public enum Edge: UInt8, Sendable { case clamp, `repeat`, mirror, transparent }
-    /// Between pixels, and between levels.
+    /// Between pixels, and between levels. Not every device mixes pixels of 32 bits for each colour: see ``GPUAbilities/smoothFloats``.
     public var filter = Filter.linear, levels = Filter.nearest
     public var edge = Edge.clamp
     /// How many samples it may take where a surface is seen from the side, up to 16.

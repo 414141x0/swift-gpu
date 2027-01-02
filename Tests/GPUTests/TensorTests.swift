@@ -61,6 +61,12 @@ import Testing
             try work.run(count: b.tensor) { t in let from = t.reads(c), to = t.writes(&b); to[t.own] = from[t.index, t.position.y] * 10 }
         }
         #expect(try b.values() == [20, 60, 100, 30, 70, 110, 40, 80, 120, 50, 90, 130])
+        // Two that take turns: what one step has made is where the next one begins.
+        var now = try GPUUniqueTensor<Float, 2, _>(gpu.makeTensor([Float](repeating: 0, count: 9), [3, 3]), of: gpu), next = try GPUUniqueTensor<Float, 2, _>([3, 3], on: gpu)
+        try await gpu.perform { work throws(GPUError) in
+            for _ in 0..<5 { try work.run(turned(count: next.tensor, from: now, to: &next, add: 1)); swap(&now, &next) }
+        }
+        #expect(try now.values() == [Float](repeating: 5, count: 9))
         let s = try gpu.makeTensor((0..<24).map { Int16($0) }, [2, 3, 4]), out = try gpu.makeTensor(of: Int32.self, [2])
         try await gpu.run(sums(count: 2, from: s, to: out))
         #expect(try gpu.values(of: out.array) == [66, 210])

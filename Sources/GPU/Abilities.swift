@@ -12,7 +12,7 @@ public struct GPUAbilities: OptionSet, Sendable {
 
     /// Textures, and all that is drawn into them.
     public static let pictures = Self(rawValue: 1)
-    /// Rays, and scenes for them: `GPURays`. Some of them have parts of the GPU of their own for that, and then it is much faster.
+    /// Rays, and scenes for them: `GPURays`. That is from the Apple 9 family on, M3 and A17 Pro, which have parts of their own for it.
     public static let rays = Self(rawValue: 1 << 1)
     /// Passes with fewer pixels where nobody looks: ``GPURateMap``.
     public static let rates = Self(rawValue: 1 << 2)
@@ -28,5 +28,15 @@ public struct GPUAbilities: OptionSet, Sendable {
     public static let sums = Self(rawValue: 1 << 7)
     /// A unit for just that in each core of the GPU, which makes it three to four times as fast for matrices of 16 bits. `swift-tensors` goes there by itself.
     public static let fastSums = Self(rawValue: 1 << 8)
+    /// It works while the processor does something else, so both can share what there is to do. One that is the processor itself can't.
+    public static let overlap = Self(rawValue: 1 << 9)
+    /// Meshes that the GPU decides upon itself: in lists of commands, or as many as it finds in memory, ``GPUCount/found(_:)``.
+    public static let foundMeshes = Self(rawValue: 1 << 10)
+    /// Samplers mix the pixels of textures with 32 bits for each colour. Without it they take the nearest one, whatever they were told, and textures with 16 bits are the ones to mix.
+    public static let smoothFloats = Self(rawValue: 1 << 11)
 }
 extension GPUDevice { public var abilities: GPUAbilities { [] } }
+extension GPUDevice {
+    public func makeTexture(_ descriptor: GPUTextureDescriptor, in array: GPUArray<UInt8>, bytesPerRow: Int) throws(GPUError) -> GPUTexture { throw .unavailable }
+    public var rowAlignment: Int { 16 }
+}
