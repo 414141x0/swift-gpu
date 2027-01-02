@@ -1,5 +1,5 @@
 {
-  "originHash" : "53cf150109541c571d553d8c8c2e6fe89edb5645032aa4644c6581f2c43cb77a",
+  "originHash" : "0e092d688ae137c982271afb620753c3e1d9e9d79e9387133ae6078cd3ac8382",
   "pins" : [
     {
       "identity" : "swift-parallel",
@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/414141x0/swift-shaders.git",
       "state" : {
-        "revision" : "59f4bbd5e7ddf757e2a650f70e386bbb0a32eb5e",
-        "version" : "0.2.1"
+        "revision" : "833a29f5bc7f943cb6be7f2fafb918218d85f7ac",
+        "version" : "0.2.2"
       }
     },
     {

@@ -105,6 +105,8 @@ public protocol GPUCommands {
     var giveBack: (GPUArray<UInt8>) -> Void { get }
     /// The kernel of a shader that was just written down. One that was made of the same shader before is taken again.
     func kernel(of shader: Shader) throws(GPUError) -> GPUKernel
+    /// The same kernel with changes beside its values, or nil if nothing changes: see ``GPUFollowedShader``, which does all of it.
+    func following(_ kernel: GPUKernel, _ isFollowed: (GPUFollowed.Place) -> Bool) throws(GPUError) -> GPUFollowed?
     /// Whether shaders are to tell of an index that there isn't.
     var tellsMistakes: Bool { get }
     /// Whether ``GPUWork/multiply(_:_:into:rows:inner:columns:matrices:)`` is the best way to multiply.
@@ -123,6 +125,7 @@ public protocol GPUDrawing {
 extension GPUCommands {
     public var hasProducts: Bool { false }
     public func kernel(of shader: Shader) throws(GPUError) -> GPUKernel { throw .unavailable }
+    public func following(_ kernel: GPUKernel, _ isFollowed: (GPUFollowed.Place) -> Bool) throws(GPUError) -> GPUFollowed? { throw .unavailable }
     public func room(byteCount: Int, stays: Bool) throws(GPUError) -> GPUArray<UInt8> { throw .unavailable }
     public var giveBack: (GPUArray<UInt8>) -> Void { { _ in } }
     public var tellsMistakes: Bool { false }

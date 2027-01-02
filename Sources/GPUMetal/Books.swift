@@ -197,7 +197,8 @@ final class Kernel {
     let state: any MTLComputePipelineState, program: Program
     /// How many threads the GPU runs at once, how many can be in a group, and how many have to be, if the shader counts on it.
     let wide: Int, most: Int, group: Int
-    init(_ state: any MTLComputePipelineState, _ program: Program, group: Int) { self.state = state; self.program = program; self.group = group; wide = state.threadExecutionWidth; most = state.maxTotalThreadsPerThreadgroup }
+    let followed: GPUFollowedShader
+    init(_ state: any MTLComputePipelineState, _ program: Program, _ shader: Shader, group: Int) { self.state = state; followed = GPUFollowedShader(shader); self.program = program; self.group = group; wide = state.threadExecutionWidth; most = state.maxTotalThreadsPerThreadgroup }
 }
 
 extension MetalDevice {

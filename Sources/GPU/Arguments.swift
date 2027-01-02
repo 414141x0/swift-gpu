@@ -90,6 +90,19 @@ public protocol GPUValue: Sendable {
         members.append(GPUShape.array, stride: MemoryLayout<T>.stride)
         members.append(UInt32.shaderType.key)
     }
+    /// Where the array is whose address is at a place, and how many values it has.
+    func array(at byte: Int) -> (start: UInt64, count: Int) { (word(at: byte), Int(UInt32(truncatingIfNeeded: word(at: byte + 8)))) }
+    /// Adds an array of which only this is known.
+    mutating func append(array address: UInt64, count: Int, stride: Int, isLent: Bool) {
+        let n = members.count
+        put(address, size: 8, alignment: 8)
+        arrays |= 1 &<< UInt64((used &- 8) >> 3)
+        if count == 0 { empty |= 1 &<< UInt64((used &- 8) >> 3) }
+        put(UInt32(truncatingIfNeeded: count), size: 4, alignment: 4)
+        members.append(GPUShape.array, stride: stride)
+        members.append(UInt32.shaderType.key)
+        if isLent { members.lend(from: n) }
+    }
     /// Adds something that the program only knows by a number: a sampler, what rays can hit, functions.
     @inlinable public mutating func append(handle: UInt64, of type: ValueType) { put(handle, size: 8, alignment: 8); members.append(type.key) }
     @inlinable mutating func append(texture t: GPUTexture) {

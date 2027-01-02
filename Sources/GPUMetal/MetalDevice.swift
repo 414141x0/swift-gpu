@@ -56,6 +56,8 @@ public final class MetalDevice: GPUDevice {
     public let reportsMistakes: Bool
     /// Where the notes of shaders go.
     let log: (any MTLLogState)?
+    /// Who wants to know what was compiled.
+    private let compiled: (([Shader], Double) -> Void)?
     private var samplers: [GPUSamplerDescriptor: any MTLSamplerState] = [:]
     private var depthStates: [DepthState: any MTLDepthStencilState] = [:]
     /// The kernels of shaders that were written down where they were needed, by the key of their program.
@@ -72,9 +74,11 @@ public final class MetalDevice: GPUDevice {
     ///   - reportsMistakes: Whether shaders tell of an index that there isn't: whoever waits for them gets ``GPUError/badIndex(_:)`` then. Without that they take the last value there is.
     ///     It is for finding mistakes, and takes time.
     ///   - notes: Gets each line that a shader writes with `note("…")`, and the name of that shader, some time after it ran. Without it, such lines go nowhere.
-    public init(_ device: (any MTLDevice)? = nil, metal4: Bool = true, reportsMistakes: Bool = false, notes: (@Sendable (_ line: String, _ shader: String) -> Void)? = nil) throws(GPUError) {
+    ///   - compiled: Is told of all shaders of a kernel or a pipeline once they are ready, and how many seconds that took. So you see what made a frame late, or what became of them: `Shader`
+    ///     has a program, and that has a `text`.
+    public init(_ device: (any MTLDevice)? = nil, metal4: Bool = true, reportsMistakes: Bool = false, notes: (@Sendable (_ line: String, _ shader: String) -> Void)? = nil, compiled: ((_ shaders: [Shader], _ duration: Double) -> Void)? = nil) throws(GPUError) {
         guard let device = device ?? MTLCreateSystemDefaultDevice(), let nothing = device.makeBuffer(length: 2 * Self.largestStride, options: .storageModeShared) else { throw .unavailable }
-        self.device = device; self.nothing = nothing; self.reportsMistakes = reportsMistakes
+        self.device = device; self.nothing = nothing; self.reportsMistakes = reportsMistakes; self.compiled = compiled
         if let notes {
             let d = MTLLogStateDescriptor()
             d.level = .debug; d.bufferSize = 1 << 20
@@ -366,6 +370,8 @@ public final class MetalDevice: GPUDevice {
         return l
     }
     public func makePipeline(_ p: GPUPipelineDescriptor) throws(GPUError) -> GPUPipeline {
+        let start = HardwareSync.now
+        defer { compiled?(p.shaders, Double(HardwareSync.now - start) / 1e9) }
         var (all, program) = try functions(p.shaders, calling: p.functions, isForCommands: p.isForCommands)
         let fragment = p.fragment == nil ? nil : all.last
         let state: any MTLRenderPipelineState
@@ -407,6 +413,8 @@ public final class MetalDevice: GPUDevice {
         }
     }
     public func makeKernel(_ k: GPUKernelDescriptor) throws(GPUError) -> GPUKernel {
+        let start = HardwareSync.now
+        defer { compiled?([k.shader], Double(HardwareSync.now - start) / 1e9) }
         var (all, program) = try functions([k.shader], calling: k.functions, isForCommands: k.isForCommands)
         let shader = k.shader, d = MTLComputePipelineDescriptor()
         d.computeFunction = all[0].main; if let l = Self.linked(all[0], program) { d.linkedFunctions = l }; d.supportIndirectCommandBuffers = k.isForCommands
@@ -416,7 +424,7 @@ public final class MetalDevice: GPUDevice {
         do { state = try device.makeComputePipelineState(descriptor: d, options: []).0 } catch { throw .badShader("\(program.names): \(error.localizedDescription)") }
         guard shader.program.group <= state.maxTotalThreadsPerThreadgroup else { throw .badShader("\(program.names): only \(state.maxTotalThreadsPerThreadgroup) threads fit in a group, not \(shader.program.group).") }
         try note(all, in: &program) { _, f in state.functionHandle(function: f) }
-        return GPUKernel(id: kernels.insert(Kernel(state, program, group: shader.program.group)), address: k.isForCommands ? metal_number(state.gpuResourceID) : 0)
+        return GPUKernel(id: kernels.insert(Kernel(state, program, reportsMistakes ? shader.telling : shader, group: shader.program.group)), address: k.isForCommands ? metal_number(state.gpuResourceID) : 0)
     }
     /// Finds the kernel of a shader, or makes it. Those that nobody has wanted for a long time are forgotten when there are too many.
     func kernel(of shader: Shader) throws(GPUError) -> GPUKernel {
@@ -432,6 +440,7 @@ public final class MetalDevice: GPUDevice {
         if written.count > Self.mostWritten { forgetWritten() }
         return k
     }
+    func following(_ kernel: GPUKernel, _ isFollowed: (GPUFollowed.Place) -> Bool) throws(GPUError) -> GPUFollowed? { try kernels.find(kernel.id).followed.kernel(isFollowed) { s throws(GPUError) in try self.kernel(of: s) } }
     private func forgetWritten() {
         var turns: [Int] = []
         for (_, l) in written.all { for one in l { turns.append(one.turn) } }
@@ -545,6 +554,8 @@ extension MetalDevice: GPUTileDevice {
         #if targetEnvironment(simulator)
         throw .unavailable
         #else
+        let start = HardwareSync.now
+        defer { compiled?([shader], Double(HardwareSync.now - start) / 1e9) }
         var (all, program) = try functions([shader])
         let d = MTLTileRenderPipelineDescriptor()
         d.tileFunction = all[0].main; if let l = Self.linked(all[0]) { d.linkedFunctions = l }; d.threadgroupSizeMatchesTileSize = true; d.rasterSampleCount = max(sampleCount, 1)

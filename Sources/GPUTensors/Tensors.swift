@@ -150,6 +150,17 @@ extension GPUWork {
         for i in 0..<rank { let (m, isTooLarge) = n.multipliedReportingOverflow(by: shape[i]); if isTooLarge || shape[i] < 0 { throw .outOfMemory }; n = m }
         return GPUTensor(try scratch(of: type, count: n), shape: shape)
     }
+    /// Says that no job that is still to come needs this room: see ``GPU/GPUWork/giveBack(_:)``.
+    public mutating func giveBack<T: HostNumber, let rank: Int>(_ t: GPUTensor<T, rank>) { giveBack(t.array) }
+    /// How much a tensor changes, as far as the work has come: see ``GPU/GPUWork/following(_:_:)``. Nil if it doesn't.
+    public func direction<T: HostNumber, let rank: Int>(of t: GPUTensor<T, rank>) -> GPUTensor<T, rank>? { direction(of: t.array).map { GPUTensor(array: $0, shape: t.shape, strides: t.strides) } }
+}
+extension GPUDirections {
+    /// Says that `changes` has what the values of a tensor change by. They lie in memory as those do.
+    public mutating func put<T: HostNumber, let rank: Int>(_ changes: GPUTensor<T, rank>, for t: GPUTensor<T, rank>) {
+        for i in 0..<rank { precondition(changes.shape[i] == t.shape[i] && changes.strides[i] == t.strides[i], "the changes don't lie as the values do") }
+        put(changes.array, for: t.array)
+    }
 }
 extension GPUThread {
     public mutating func reads<T: HostNumber, let rank: Int, D: GPUDevice>(_ t: borrowing GPUUniqueTensor<T, rank, D>) -> Tensor<T, rank> { reads(t.tensor) }

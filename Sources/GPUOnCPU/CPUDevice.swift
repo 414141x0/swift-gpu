@@ -28,12 +28,13 @@ public final class CPUDevice: GPUDevice {
     /// What the cores have for themselves. It stays, so that nobody has to lay it out anew.
 
     /// A kernel, and the program that it was made of.
-    final class Kernel: Sendable {
+    final class Kernel {
         let tape: Tape, signature: GPUSignature, name: String
+        let followed: GPUFollowedShader
         let tables: UInt64
         /// If it multiplies matrices, where they are. The processor has something better for that than a list of steps.
         let product: ProductPlaces?
-        init(tape: Tape, signature: GPUSignature, name: String, tables: UInt64, product: ProductPlaces?) { self.tape = tape; self.signature = signature; self.name = name; self.tables = tables; self.product = product }
+        init(tape: Tape, _ shader: Shader, signature: GPUSignature, name: String, tables: UInt64, product: ProductPlaces?) { self.tape = tape; followed = GPUFollowedShader(shader); self.signature = signature; self.name = name; self.tables = tables; self.product = product }
     }
     private var kernels: [Kernel?] = []
     private var written: [UInt64: [(shader: Shader, kernel: GPUKernel)]] = [:]
@@ -104,7 +105,7 @@ public final class CPUDevice: GPUDevice {
         let shader = reportsMistakes ? k.shader.telling : k.shader, tape = try Translation.tape(shader.program)
         var tables: UInt64 = 0
         if !tape.tables.isEmpty { tables = try makeArray(tape.tables).pointer.rawValue }
-        kernels.append(Kernel(tape: tape, signature: try GPUSignature([shader]), name: shader.program.name, tables: tables, product: ProductPlaces(k.shader)))
+        kernels.append(Kernel(tape: tape, shader, signature: try GPUSignature([shader]), name: shader.program.name, tables: tables, product: ProductPlaces(k.shader)))
         return GPUKernel(id: UInt32(kernels.count - 1), address: 0)
     }
     func kernel(_ k: GPUKernel) throws(GPUError) -> Kernel {
@@ -224,6 +225,7 @@ public struct CPUCommands: GPUCommands {
         work.append(.run(kernel, count, room))
     }
     public func kernel(of shader: Shader) throws(GPUError) -> GPUKernel { try device.kernel(of: shader) }
+    public func following(_ kernel: GPUKernel, _ isFollowed: (GPUFollowed.Place) -> Bool) throws(GPUError) -> GPUFollowed? { try device.kernel(kernel).followed.kernel(isFollowed) { s throws(GPUError) in try device.kernel(of: s) } }
     public func room(byteCount: Int, stays: Bool) throws(GPUError) -> GPUArray<UInt8> { stays ? try device.makeArray(of: UInt8.self, count: byteCount) : try device.room(byteCount: byteCount) }
     public var giveBack: (GPUArray<UInt8>) -> Void { { [device] in device.release($0) } }
     public var tellsMistakes: Bool { device.reportsMistakes }

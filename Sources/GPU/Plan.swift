@@ -36,22 +36,19 @@ public struct GPUPlan: ~Copyable {
 extension GPUWork {
     /// Takes down jobs without doing them. Only jobs can be in it, and no draws or copies.
     public mutating func plan(_ record: (inout Self) throws(GPUError) -> Void) throws(GPUError) -> GPUPlan {
-        var before = planned.take()
+        var before = planned.take(), scratch = Scratch()
         planned = GPUPlan()
+        // Its room is its own, and who follows its jobs does so when they are done.
+        let directions = directions.take()
+        defer { self.directions = directions }
+        swap(&scratch, &self.scratch)
         var wrong: GPUError?
         do throws(GPUError) { try record(&self) } catch { wrong = error }
         let made = planned.take()
         planned = before.take()
+        swap(&scratch, &self.scratch)
         if let wrong { throw wrong }
         return made ?? GPUPlan()
-    }
-    /// Room for what one job leaves for the next. Nobody has to give it back: it is there until the work is done, and if it is for a plan, for as long as the plan is.
-    public mutating func scratch<T>(of type: T.Type = T.self, count: Int) throws(GPUError) -> GPUArray<T> {
-        let (size, isTooLarge) = count.multipliedReportingOverflow(by: MemoryLayout<T>.stride)
-        guard count >= 0, !isTooLarge else { throw .outOfMemory }
-        let room = try commands.room(byteCount: size, stays: planned != nil)
-        if planned != nil { planned!.keep(room, giveBack: commands.giveBack) }
-        return room.bound(to: type)
     }
     /// Does all that is in a plan, after what it needs of what was before.
     @inlinable public mutating func run(_ plan: borrowing GPUPlan) throws(GPUError) {

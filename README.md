@@ -77,7 +77,13 @@ So there are three ways to a job. Start with the first:
 | `@Kernel struct` | used in several places, or needs a name |
 | `work.plan { work in … }` | many jobs that are done again and again: each is thought of once, and `work.run(plan)` only hands it on |
 
-`work.scratch(of: Float.self, count: n)` is room for what one job leaves for the next. Nobody has to give it back.
+`work.scratch(of: Float.self, count: n)` is room for what one job leaves for the next. Nobody has to give it back. But a long way of jobs needs little memory if you say what is over: `work.giveBack(room)`, or for all that was taken in between:
+
+```swift
+for l in layers { try work.reusingScratch { work throws(GPUError) in try l.run(&work, in: &state) } }     // as much as for one layer
+```
+
+A job that writes to such a room waits for those before it that still read it.
 
 Things that are alike share a plan. It is written down for the first of them, and the others only say whose memory takes the place of which:
 
@@ -243,6 +249,21 @@ Each can also take down its jobs in a submission of yours (`recordScan(into:…)
 | Totals of three million | 0.28 ms | 0.77 ms |
 | Finding in a million | 0.21 ms | 1.4 ms |
 
+## How much it all changes
+
+If a job has numbers that could be a little larger or smaller, `following` says how much everything that comes of them would change. The jobs stay as they are; each of them is written down once more, with the changes beside the values:
+
+```swift
+var directions = GPUDirections()
+directions.put(v, for: weights)                                       // the weights go this way
+try work.following(directions) { work throws(GPUError) in
+    try run(&work)                                                    // jobs, and plans of jobs
+    change = work.direction(of: result)                               // and so the result goes that way
+}
+```
+
+It goes through branches, loops, memory, what threads do together, and products of matrices. This is the exact slope and no estimate, whatever the jobs do. If they work out slopes themselves, it says how much those change: see [swift-tensors](https://github.com/414141x0/swift-tensors). Jobs that have nothing to do with what changes cost nothing more, and a product of two matrices that both change is three products.
+
 ## Without a GPU
 
 ```swift
@@ -252,7 +273,7 @@ let device = CPUDevice()
 try device.submit { c throws(GPUError) in try c.run(scale(count: n, from: from, to: to, factor: 2)) }
 ```
 
-`CPUDevice` is a `GPUDevice` like any other: for machines without a GPU that one may use, and for tests. It takes arrays and kernels with all that they can do, groups and SIMD groups of 32 threads too, and answers as the GPU does. Textures, pictures, rays and lists throw an error. A shader becomes a list of steps there, each core does them for 32 threads at once, and nothing is compiled. Products of matrices go to the matrix unit of the processor, with [swift-simd](https://github.com/414141x0/swift-simd). On an M4 Pro:
+`CPUDevice` is a `GPUDevice` like any other: for machines without a GPU that one may use, and for tests. It takes arrays and kernels with all that they can do, groups and SIMD groups of 32 threads too, and answers as the GPU does. Textures, pictures, rays and lists throw an error. A shader becomes a list of steps there, each core does them for 32 threads at once, and nothing is compiled. Products of matrices go to the matrix unit of the processor, with [swift-simd](https://github.com/414141x0/swift-simd), but not those that are followed: these are plain loops, and much slower. On an M4 Pro:
 
 | | GPU | 12 cores |
 | --- | ---: | ---: |
@@ -271,6 +292,8 @@ Running our tests on both found a mistake in the GPU's compiler: see [swift-shad
 ```swift
 If(x > 2) { note("\(x) at \(t.index)") }          // job 2.500000 at 2
 ```
+
+What makes a frame late is often a shader that is new. `MetalDevice(compiled: { shaders, seconds in … })` tells you of each, and `shaders[0].program.text` is what it does.
 
 ## When it is worth it
 
@@ -295,8 +318,8 @@ In simulators there is no Metal 4 and there are no rays, and shaders can't find 
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.1"))
-.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.1"))
+.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.2"))
+.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.2"))
 ```
 
 and `.product(name: "GPU", package: "swift-gpu")`, `"GPUMetal"`, and `"Shaders"` and `"ShaderDialect"` from swift-shaders to the target. Needs Swift 6.4 and macOS, iOS, tvOS or visionOS 27. `Tools/audit.sh` compiles all but `GPUMetal` as Embedded Swift, and makes sure that what must not compile doesn't.

@@ -138,6 +138,9 @@ public struct GPUWork<Commands: GPUCommands>: ~Copyable {
     @usableFromInline var uses = GPUUses()
     /// Where jobs go that aren't to be done now.
     @usableFromInline var planned: GPUPlan? = nil
+    @usableFromInline var scratch = Scratch()
+    /// In which directions arrays go, if somebody wants to know what that changes.
+    @usableFromInline var directions: GPUDirections? = nil
     @inlinable init(_ commands: Commands) { self.commands = commands }
 
     /// A job of a kernel that was made from a struct. See ``Kernel(group:precise:)``.
@@ -155,11 +158,12 @@ public struct GPUWork<Commands: GPUCommands>: ~Copyable {
         try run(kernel, count: count, access.arguments, all)
     }
     @inlinable mutating func run(_ kernel: GPUKernel, count: GPUCount, _ arguments: borrowing GPUArguments, _ all: GPUUses) throws(GPUError) {
+        if directions != nil { return try follow(kernel, count: count, arguments, all) }
         if planned != nil { planned!.jobs.append(GPUPlan.One(kernel: kernel, count: count, arguments: copy arguments, uses: all)); return }
         if uses.meet(all) { try commands.barrier() }
         try commands.run(kernel, count: count, arguments)
     }
-    @inlinable func onlyJobs() throws(GPUError) { if planned != nil { throw .badArguments("Only jobs can be in a plan.") } }
+    @inlinable func onlyJobs() throws(GPUError) { if planned != nil || directions != nil { throw .badArguments("Only jobs can be \(planned != nil ? "in a plan" : "followed").") } }
     @inlinable public mutating func run(_ kernel: GPUKernel, count: Int, _ arguments: (inout GPUAccess) -> Void) throws(GPUError) {
         try run(kernel, count: .exactly(SIMD3(count, 1, 1)), arguments)
     }

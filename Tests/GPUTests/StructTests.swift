@@ -185,4 +185,79 @@ import Testing
             for k in 0..<3 { #expect(try Array(gpu.values(of: y[k])[(n / 2)...]) == from[k][(n / 2)...].map { $0 * 2 + 1 }, "\(round)") }
         }
     }
+
+    /// Forty steps, each of which needs room of its own, and the sum of them all.
+    private func steps<C: GPUCommands>(_ work: inout GPUWork<C>, _ x: GPUArray<Float>, into y: GPUArray<Float>, _ how: Int) throws(GPUError) {
+        func step(_ work: inout GPUWork<C>, _ x: GPUArray<Float>, _ k: Float) throws(GPUError) -> GPUArray<Float> {
+            let a = try work.scratch(of: Float.self, count: x.count), b = try work.scratch(of: Float.self, count: x.count)
+            try work.run(count: x.count) { t in let x = t.reads(x), a = t.writes(a); a[t.own] = x[t.index] + t.value(k) }
+            try work.run(count: x.count) { t in let a = t.reads(a), b = t.writes(b); b[t.own] = a[t.index] * 2 - t.value(k) }
+            if how == 1 { work.giveBack(a) }
+            return b
+        }
+        var last = x
+        for k in 0..<40 {
+            let before = last
+            last = how == 2 ? try work.reusingScratch(keeping: { [$0.bound(to: UInt8.self)] }) { work throws(GPUError) in try step(&work, before, Float(k % 3)) } : try step(&work, before, Float(k % 3))
+            if how > 0 { work.giveBack(before) }
+            try work.run(count: x.count) { t in let l = t.reads(last), y = t.shares(y); y[t.index] = (y[t.index] + l[t.index]) * 0.5 }
+        }
+        try work.run(count: x.count) { t in let l = t.reads(last), y = t.shares(y); y[t.index] = y[t.index] + l[t.index] }
+    }
+    @Test("Room that nobody needs any more is used again, and nothing else changes", arguments: [false, true]) func rooms(large: Bool) async throws {
+        let gpu = try MetalDevice(reportsMistakes: true), n = large ? 200_000 : 1000, x = try gpu.makeArray((0..<n).map { Float($0 % 17) })
+        var all: [[Float]] = [], sizes: [Int] = []
+        for how in 0..<3 {
+            for isPlanned in [false, true] {
+                let y = try gpu.makeArray([Float](repeating: 0, count: n))
+                try await gpu.perform { work throws(GPUError) in
+                    if isPlanned {
+                        let other = try work.scratch(of: Float.self, count: n)
+                        work.giveBack(other)
+                        let plan = try work.plan { work throws(GPUError) in
+                            try steps(&work, x, into: y, how)
+                            sizes.append(work.scratchByteCount)
+                        }
+                        #expect(work.scratchByteCount == 4 * n)
+                        try work.run(plan)
+                    } else {
+                        try steps(&work, x, into: y, how)
+                        // Memory of somebody else isn't touched.
+                        work.giveBack(x); work.giveBack(y[(n / 2)...])
+                        let z = try work.scratch(of: Float.self, count: n)
+                        try work.run(count: n) { t in let z = t.writes(z); z[t.own] = 7 }
+                        sizes.append(work.scratchByteCount)
+                    }
+                }
+                all.append(try gpu.values(of: y))
+            }
+        }
+        #expect(all.allSatisfy { $0 == all[0] } && all[0][1] != all[0][2])
+        #expect(sizes == [81, 80, 3, 3, 3, 3].map { $0 * 4 * n }, "\(sizes.map { Double($0) / Double(4 * n) })")
+    }
+    @Test("What is as large as it has to be, and not much larger") func sizes() throws {
+        let gpu = try MetalDevice()
+        try gpu.performAndWait { work throws(GPUError) in
+            func bytes(_ n: Int) throws(GPUError) -> GPUArray<UInt8> { try work.scratch(of: UInt8.self, count: n) }
+            let a = try bytes(100), b = try bytes(1000)
+            work.giveBack(a); work.giveBack(b); work.giveBack(b)
+            let c = try bytes(600)                                  // would waste too much
+            #expect(c.pointer != b.pointer && work.scratchByteCount == 1700)
+            let d = try bytes(700), e = try bytes(100), f = try bytes(0)
+            #expect(d.pointer == b.pointer && d.count == 700 && e.pointer == a.pointer && f.count == 0 && work.scratchByteCount == 1700)
+            work.giveBack(d)
+            #expect(try bytes(1000).pointer == b.pointer)           // the room is whole again
+            // Of what is made in there, a part is kept. It stands for all of its room.
+            let part = try work.reusingScratch(keeping: { [$0] }) { work throws(GPUError) in _ = try work.scratch(of: UInt8.self, count: 300); return try work.scratch(of: UInt8.self, count: 300)[100..<200] }
+            let next = try [bytes(300), bytes(300)]
+            #expect(!next.contains { $0.byteOffset == part.byteOffset - 100 && $0.id == part.id })
+        }
+    }
+    @Test("One is told of what was compiled") func compiled() throws {
+        var all: [String] = []
+        let gpu = try MetalDevice(compiled: { shaders, duration in all += shaders.map { $0.program.name }; #expect(duration > 0 && shaders[0].program.text.contains("store")) })
+        let y = try gpu.makeArray(of: Float.self, count: 4)
+        for _ in 0..<2 { try gpu.performAndWait { work throws(GPUError) in try work.run(count: 4, named: "ones") { t in let y = t.writes(y); y[t.own] = 1 } } }
+        #expect(all == ["ones"])
+    }
 }
