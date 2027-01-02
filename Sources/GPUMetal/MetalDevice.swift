@@ -130,6 +130,15 @@ public final class MetalDevice: GPUDevice {
         while spareSize > Self.mostSpare { let b = spare.removeFirst(); spareSize -= b.length; forget(b) }
     }
     private func forget(_ object: any MTLAllocation) { resident?.removeAllocation(object); isNew = true }
+    public var abilities: GPUAbilities {
+        var all: GPUAbilities = .pictures
+        if isMetal4, device.supportsRaytracing { all.insert(.rays) }
+        if device.supportsRasterizationRateMap(layerCount: 1) { all.insert(.rates) }
+        if hasAddresses { all.insert(.lists) }
+        if device.supportsFamily(.apple10) { all.formUnion([.extremes, .corners]) }
+        if device.supportsFamily(.apple11) { all.insert(.waiting) }
+        return all
+    }
     func allocate(_ byteCount: Int) throws(GPUError) -> any MTLBuffer {
         made += 1
         // Up to an eighth more, so that there are fewer sizes.
@@ -418,6 +427,7 @@ public final class MetalDevice: GPUDevice {
         var (all, program) = try functions([k.shader], calling: k.functions, isForCommands: k.isForCommands)
         let shader = k.shader, d = MTLComputePipelineDescriptor()
         d.computeFunction = all[0].main; if let l = Self.linked(all[0], program) { d.linkedFunctions = l }; d.supportIndirectCommandBuffers = k.isForCommands
+        d.forwardProgressUsage = switch k.waiting { case .unknown: .automatic; case .seldom: .weak; case .often: .simdGroupParallel }
         // So the compiler leaves room for all of them.
         d.maxTotalThreadsPerThreadgroup = shader.program.group
         let state: any MTLComputePipelineState

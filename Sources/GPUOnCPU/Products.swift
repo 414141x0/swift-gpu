@@ -11,6 +11,8 @@ import Sync
 /// Where the arguments of one of the shaders of ``GPUMatrices`` are. The shader says so itself.
 struct ProductPlaces: Sendable {
     private let type: Scalar, isPacked: Bool, isTurned: Bool, at: [Int]
+    /// Where the changes are of what is on the left, of what is on the right, and of the result, if the shader was followed.
+    private var changes: (left: Int?, right: Int?, result: Int)?
     /// Nothing if it is another shader.
     init?(_ shader: Shader) {
         guard shader.program.name == "product", let known = GPUMatrices.shaders.first(where: { shader.program.key == $0.shader.program.key && shader.program.isSame(as: $0.shader.program) }) else { return nil }
@@ -18,13 +20,23 @@ struct ProductPlaces: Sendable {
         at = known.shader.program.fields.map { Int($0.offset) }
         guard at.count == (isPacked ? 14 : 10) else { return nil }
     }
+    /// The same with changes beside some of its arrays. Nothing if that isn't made of products: scales and offsets that change belong to each number.
+    func followed(_ f: GPUFollowed, _ program: Program) -> Self? {
+        let more = program.fields.dropFirst(at.count).filter { $0.stride > 0 }.map { Int($0.offset) }
+        func place(_ offset: Int) -> Int? { f.places.firstIndex { $0.offset == offset }.map { more[$0] } }
+        guard more.count == f.places.count, let result = place(at[2]), case let left = place(at[0]), case let right = isPacked ? nil : place(at[4]), 1 + (left == nil ? 0 : 1) + (right == nil ? 0 : 1) == more.count else { return nil }
+        var all = self
+        all.changes = (left, right, result)
+        return all
+    }
 
     /// Multiplies with what the processor has for it. `false` if numbers would be outside of their arrays: the shader knows what to do then.
     func multiply(_ size: SIMD3<Int>, _ arguments: UInt64, workers: Int, crew: Crew, in memory: SharedMemory) -> Bool {
         let given = memory[arguments], rest = at.count - 4
         func number(_ field: Int, _ k: Int = 0) -> Int { Int(given.load(at: at[field] + 4 * k, as: UInt32.self)) }
         /// Where an array is, if it has so many bytes. Behind its address there is how many values it has.
-        func array(_ field: Int, _ type: Scalar, _ byteCount: Int) -> UInt64? { number(field, 2) * type.byteCount >= byteCount ? given.load(at: at[field], as: UInt64.self) : nil }
+        func array(at place: Int, _ type: Scalar, _ byteCount: Int) -> UInt64? { Int(given.load(at: place + 8, as: UInt32.self)) * type.byteCount >= byteCount ? given.load(at: place, as: UInt64.self) : nil }
+        func array(_ field: Int, _ type: Scalar, _ byteCount: Int) -> UInt64? { array(at: at[field], type, byteCount) }
         let inner = number(rest), word: Scalar = isPacked ? .uint32 : type, uses = number(rest + 3)
         var p = Product(
             rows: size.y, inner: inner, columns: size.x, matrices: size.z,
@@ -36,7 +48,15 @@ struct ProductPlaces: Sendable {
         guard let a = array(0, .float, p.left.byteCount(p.matrices, p.rows, inner)), let c = array(2, .float, p.result.byteCount(p.matrices, p.rows, p.columns)),
             let numbers = array(4, word, (p.matrices - 1) / uses * p.next + taken.numbers), let scales = isPacked ? array(6, type, taken.scales) : 0, let offsets = isPacked ? array(8, type, taken.scales) : 0 else { return false }
         p.left.place = a; p.result.place = c; p.right.numbers = numbers; p.right.scales = scales; p.right.offsets = offsets
-        p.make(workers: workers, crew: crew)
+        var all = [p]
+        if let changes {
+            // c = a · b changes by a′ · b + a · b′.
+            guard let result = array(at: changes.result, .float, p.result.byteCount(p.matrices, p.rows, p.columns)) else { return false }
+            p.result.place = result
+            if let left = changes.left { guard let left = array(at: left, .float, p.left.byteCount(p.matrices, p.rows, inner)) else { return false }; var q = p; q.left.place = left; all.append(q) }
+            if let right = changes.right { guard let right = array(at: right, word, (p.matrices - 1) / uses * p.next + taken.numbers) else { return false }; p.right.numbers = right; p.adds = all.count > 1; all.append(p) }
+        }
+        for p in all { p.make(workers: workers, crew: crew) }
         return true
     }
 }
@@ -60,6 +80,8 @@ private struct Product: Sendable {
     /// How many bytes there are from one matrix on the right to the next, for how many products each is, and whether its rows are the columns.
     let next: Int, uses: Int, isTurned: Bool
     let memory: SharedMemory
+    /// Whether it is added to what the result has already.
+    var adds = false
 
     private func right(_ matrix: Int) -> Rows { var all = right; all.numbers += UInt64(matrix / uses * next); return all }
     /// Calls `body` for some things at a time, so that each core has enough to do for some microseconds.
@@ -81,7 +103,9 @@ private struct Product: Sendable {
                     let factors = Rows.Factors(x, for: right)
                     forEach(columns, work: inner, workers: workers, perCore: 1 << 16) { some in
                         _ = memory[left.address(m, y)].withSpan(4 * inner) { x in
-                            _ = memory[result.address(m, y, some.lowerBound)].withBytes(4 * some.count) { out in for k in some { out.storeBytes(of: right.dot(k, x, factors, from: memory), toByteOffset: 4 * (k - some.lowerBound), as: Float.self) } }
+                            _ = memory[result.address(m, y, some.lowerBound)].withBytes(4 * some.count) { out in
+                                for k in some { let at = 4 * (k - some.lowerBound); out.storeBytes(of: right.dot(k, x, factors, from: memory) + (adds ? out.bytes.load(fromByteOffset: at, as: Float.self) : 0), toByteOffset: at, as: Float.self) }
+                            }
                         }
                     }
                 }
@@ -95,7 +119,7 @@ private struct Product: Sendable {
                 let m = n / rows, y = n % rows, right = right(m)
                 _ = memory[left.address(m, y)].withSpan(4 * inner) { x in
                     _ = memory[result.address(m, y)].withBytes(4 * columns) { out in
-                        for k in 0..<columns { out.storeBytes(of: 0, toByteOffset: 4 * k, as: Float.self) }
+                        if !adds { for k in 0..<columns { out.storeBytes(of: 0, toByteOffset: 4 * k, as: Float.self) } }
                         for k in 0..<inner { right.add(k, times: x.load(fromByteOffset: 4 * k, as: Float.self), to: &out, from: memory) }
                     }
                 }
@@ -130,7 +154,7 @@ private struct Product: Sendable {
         _ = memory[left.address(m, top)].withSpan(left.byteCount(count, inner)) { a in
             _ = memory[result.address(m, top)].withBytes(result.byteCount(count, columns)) { bytes in
                 var sums = MutableSpan<Float>(mutating: &bytes)
-                for y in 0..<count { for x in y * result.apart..<y * result.apart + columns { sums[x] = 0 } }
+                if !adds { for y in 0..<count { for x in y * result.apart..<y * result.apart + columns { sums[x] = 0 } } }
                 sums.add(product: MatrixSpan(Span<Float>(viewing: a), rows: count, columns: inner, stride: left.apart), b, stride: result.apart)
             }
         }
@@ -163,7 +187,7 @@ private struct Product: Sendable {
                         var sums = desk.sums.mutableSpan
                         sums.add(product: MatrixSpan(desk.numbers.span, rows: count, columns: inner, stride: inner), MatrixSpan(turned.span.extracting(m * inner * rows..<(m + 1) * inner * rows), rows: inner, columns: rows, stride: rows), stride: rows)
                     }
-                    for y in 0..<rows { _ = memory[result.address(m, y, first)].withBytes(4 * count) { out in for k in 0..<count { out.storeBytes(of: desk.sums[k * rows + y], toByteOffset: 4 * k, as: Float.self) } } }
+                    for y in 0..<rows { _ = memory[result.address(m, y, first)].withBytes(4 * count) { out in for k in 0..<count { out.storeBytes(of: desk.sums[k * rows + y] + (adds ? out.bytes.load(fromByteOffset: 4 * k, as: Float.self) : 0), toByteOffset: 4 * k, as: Float.self) } } }
                 }
             }
         }

@@ -19,6 +19,8 @@ public struct GPUDirections: Sendable {
         var isGiven: Bool, isThere: Bool
         var end: UInt64 { start + UInt64(count) }
     }
+    /// Pictures that have another one beside them.
+    private var pictures: [(picture: GPUTexture, changes: GPUTexture)] = []
     public init() {}
 
     /// Says that `changes` has what the values of `array` change by: what is in there now, and what jobs make of it. Both have as many values, and no other array shares memory with them.
@@ -29,6 +31,13 @@ public struct GPUDirections: Sendable {
         precondition(near.isEmpty, "some of these values have a direction already")
         all.insert(One(start: start, count: array.byteCount, changes: changes.bound(to: UInt8.self), isGiven: true, isThere: true), at: near.lowerBound)
     }
+    /// The same for a picture, and another one of its size and form, whose pixels are numbers with a sign: what they are now says how much those of `picture` change, and what is painted on `picture` leaves
+    /// its changes there. Who paints on a picture with what changes has to give it one.
+    public mutating func put(_ changes: GPUTexture, for picture: GPUTexture) {
+        precondition(!pictures.contains { $0.picture == picture }, "this picture has a direction already")
+        pictures.append((picture, changes))
+    }
+    func changes(of picture: GPUTexture) -> GPUTexture? { pictures.first { picture.address != 0 ? $0.picture.address == picture.address : $0.picture == picture }?.changes }
     /// Those that have some of the bytes from an address on.
     private func near(_ start: UInt64, _ count: Int) -> Range<Int> {
         var low = 0, high = all.count
@@ -75,11 +84,13 @@ public struct GPUDirections: Sendable {
 /// A kernel that was written down once more, with changes beside its values. See ``GPUWork/following(_:_:)``.
 public struct GPUFollowed: Sendable {
     public let kernel: GPUKernel
-    /// The arrays among the arguments that have another one beside them. The kernel gets those after everything else.
+    /// The arrays and textures among the arguments that have another one beside them. The kernel gets those after everything else.
     public let places: [Place]
     public struct Place: Equatable, Sendable {
-        /// Where the array is among the arguments, in bytes, how far one of its values is from the next, and whether the kernel writes to it.
+        /// Where the array is among the arguments, in bytes, how far one of its values is from the next, and whether the kernel writes to it. If it is textures, that is 0.
         public let offset: Int, stride: Int, isWritten: Bool
+        /// Which textures it is, if all of them are counted.
+        public let textures: Range<Int>
     }
 }
 /// A shader, and what became of it each time that it was followed: a device keeps one of these for each of its kernels.
@@ -93,8 +104,11 @@ public final class GPUFollowedShader {
     ///   - make: Makes a kernel, or finds the one that was made of the same shader.
     public func kernel(_ isFollowed: (GPUFollowed.Place) -> Bool, _ make: (Shader) throws(GPUError) -> GPUKernel) throws(GPUError) -> GPUFollowed? {
         let fields = shader.program.fields
-        func place(_ n: Int) -> GPUFollowed.Place { GPUFollowed.Place(offset: fields[n].offset, stride: fields[n].stride, isWritten: fields[n].kind == .writes) }
-        let followed = fields.indices.filter { fields[$0].stride > 0 && isFollowed(place($0)) }
+        func place(_ n: Int) -> GPUFollowed.Place {
+            let f = fields[n], isTexture = f.kind == .texture, before = isTexture ? fields[..<n].reduce(0) { $0 + ($1.kind == .texture ? $1.count : 0) } : 0
+            return GPUFollowed.Place(offset: f.offset, stride: f.stride, isWritten: isTexture ? f.type.access == .write || f.type.access == .readWrite : f.kind == .writes, textures: before..<before + (isTexture ? f.count : 0))
+        }
+        let followed = fields.indices.filter { (fields[$0].stride > 0 || fields[$0].kind == .texture) && isFollowed(place($0)) }
         if followed.isEmpty { return nil }
         if !all.contains(where: { $0.followed == followed }) { let (s, arrays) = shader.following(followed); all.append((followed, s, arrays)) }
         guard let one = all.first(where: { $0.followed == followed }), !one.arrays.isEmpty else { return nil }
@@ -114,7 +128,7 @@ extension GPUWork {
     /// itself changes that way, which is what a matrix with all slopes of slopes would give, times the direction, and nobody has to make that matrix.
     ///
     /// A job that has to do with something that changes does both. That takes twice the memory and two to four times the time: a product of which both sides change is three of them. Others are done as
-    /// they are. The rooms for changes are there until the work is done. Only jobs can be in it. What a shader finds in memory by an address isn't followed, nor what it takes out of a texture.
+    /// they are. The rooms for changes are there until the work is done. Only jobs can be in it. What a shader finds in memory by an address isn't followed.
     public mutating func following<Result>(_ directions: GPUDirections, _ body: (inout Self) throws(GPUError) -> Result) throws(GPUError) -> Result {
         let before = self.directions
         self.directions = directions
@@ -124,19 +138,29 @@ extension GPUWork {
     /// How much an array changes, as far as the work has come. Nil if it doesn't.
     public func direction<T>(of array: GPUArray<T>) -> GPUArray<T>? { directions?.changes(array.pointer.rawValue, array.byteCount)?.bound(to: T.self) }
 
+    public func direction(of picture: GPUTexture) -> GPUTexture? { directions?.changes(of: picture) }
+
     @usableFromInline mutating func follow(_ kernel: GPUKernel, count: GPUCount, _ arguments: borrowing GPUArguments, _ all: GPUUses) throws(GPUError) {
         guard var directions else { return }
         // What is done for the changes isn't followed itself.
         self.directions = nil
         defer { self.directions = directions }
         let found = try commands.following(kernel) { [directions, arguments = copy arguments] place in
+            if !place.textures.isEmpty { return place.textures.contains { directions.changes(of: arguments.texture($0, at: place.offset + 8 * ($0 - place.textures.lowerBound))) != nil } }
             let (start, count) = arguments.array(at: place.offset)
             return count > 0 && directions.doChange(start, count * place.stride)
         }
         guard let found else { return try run(kernel, count: count, arguments, all) }
-        guard arguments.byteCount + 8 + 16 * found.places.count <= GPUArguments.capacity else { throw .badArguments("With a direction for each, these are too many arrays for one job.") }
+        guard arguments.byteCount + 8 + found.places.reduce(0, { $0 + 16 * max($1.textures.count, 1) }) <= GPUArguments.capacity else { throw .badArguments("With a direction for each, these are too many arrays for one job.") }
         var more = copy arguments, uses = all
         for p in found.places {
+            for n in p.textures {
+                let picture = arguments.texture(n, at: p.offset + 8 * (n - p.textures.lowerBound)), changes = directions.changes(of: picture)
+                if p.isWritten, changes == nil, picture != .none { throw .badArguments("What is painted on a picture changes, and it has no direction: put one for it.") }
+                if p.isWritten { more.append(changes ?? .none) } else { more.append(reading: changes ?? .none) }
+                if let changes { uses.add(GPUUses.One(changes, writes: p.isWritten)) }
+            }
+            if !p.textures.isEmpty { continue }
             let (start, count) = arguments.array(at: p.offset), size = count * p.stride
             if count > 0, directions.changes(start, size) == nil { try makeRoom(start, size, &directions) }
             let changes = count > 0 ? directions.changes(start, size) : nil

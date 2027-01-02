@@ -10,6 +10,9 @@ import _Concurrency
 public protocol GPUDevice: AnyObject {
     associatedtype Commands: GPUCommands
 
+    /// What this one can do and others can't.
+    var abilities: GPUAbilities { get }
+
     // MARK: Memory
 
     /// What is in it is left from before.

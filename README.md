@@ -262,7 +262,7 @@ try work.following(directions) { work throws(GPUError) in
 }
 ```
 
-It goes through branches, loops, memory, what threads do together, and products of matrices. This is the exact slope and no estimate, whatever the jobs do. If they work out slopes themselves, it says how much those change: see [swift-tensors](https://github.com/414141x0/swift-tensors). Jobs that have nothing to do with what changes cost nothing more, and a product of two matrices that both change is three products.
+It goes through branches, loops, memory, pictures, what threads do together, and products of matrices. A picture gets another one for its changes, with `directions.put(change, for: picture)`; its format needs numbers with a sign, as `.r32Float` has. This is the exact slope and no estimate, whatever the jobs do. If they work out slopes themselves, it says how much those change: see [swift-tensors](https://github.com/414141x0/swift-tensors). Jobs that have nothing to do with what changes cost nothing more, and a product of two matrices that both change is three products.
 
 ## Without a GPU
 
@@ -273,17 +273,28 @@ let device = CPUDevice()
 try device.submit { c throws(GPUError) in try c.run(scale(count: n, from: from, to: to, factor: 2)) }
 ```
 
-`CPUDevice` is a `GPUDevice` like any other: for machines without a GPU that one may use, and for tests. It takes arrays and kernels with all that they can do, groups and SIMD groups of 32 threads too, and answers as the GPU does. Textures, pictures, rays and lists throw an error. A shader becomes a list of steps there, each core does them for 32 threads at once, and nothing is compiled. Products of matrices go to the matrix unit of the processor, with [swift-simd](https://github.com/414141x0/swift-simd), but not those that are followed: these are plain loops, and much slower. On an M4 Pro:
+`CPUDevice` is a `GPUDevice` like any other: for machines without a GPU that one may use, and for tests. It takes arrays and kernels with all that they can do, groups and SIMD groups of 32 threads too, and answers as the GPU does. Textures, pictures, rays and lists throw an error. A shader becomes a list of steps there, each core does them for 32 threads at once, and nothing is compiled. Products of matrices go to the matrix unit of the processor, with [swift-simd](https://github.com/414141x0/swift-simd), and so do those that are followed. On an M4 Pro:
 
 | | GPU | 12 cores |
 | --- | ---: | ---: |
 | 4 million numbers, scaled | 0.18 ms | 0.6 to 0.9 ms |
 | `exp` of 4 million numbers | | 1.1 ms |
 | 1024 × 1024 times the same | 0.4 ms | 1.2 to 1.5 ms |
+| The same, and how much it changes if both do | 2.7 ms | 4.2 ms |
 
 Before M4 and A18, Apple's processors have a matrix unit that Apple never described. It is left alone unless your own package asks for it: `.package(url: "https://github.com/414141x0/swift-simd.git", …, traits: ["AMX"])`.
 
 Running our tests on both found a mistake in the GPU's compiler: see [swift-shaders](https://github.com/414141x0/swift-shaders#good-to-know).
+
+## What a device can do
+
+Most of what is here works on every GPU since M1 and A14. What doesn't is in `gpu.abilities`, so you can ask before you make a shader:
+
+```swift
+let shadows = gpu.abilities.contains(.rays) ? byRays : byMaps
+```
+
+If groups of a kernel wait for each other, say how often, with `waiting` in its description. Then the GPU can tune for that. But only where `abilities` has `.waiting` is it sure that the others go on meanwhile.
 
 ## Looking for mistakes
 
@@ -311,6 +322,8 @@ So use it for what ends up on the screen anyway, and for a lot of work on many m
 
 Metal 4 is used wherever it is there (`isMetal4`). It takes down jobs that run at the same time a little faster than Metal did before, and jobs that wait for each other a little slower, because each wait is a call of its own. `MetalDevice(metal4: false)` is the other way.
 
+All tests pass on an M4 Pro and on an iPhone with an A19 Pro.
+
 Networks that are Core ML packages run on the same GPU, but not through this package. Textures of which only parts are in memory can't be made here yet, though shaders can read them.
 
 In simulators there is no Metal 4 and there are no rays, and shaders can't find textures by themselves: they are bound by the order in which they are among the arguments, samplers have to be made in the shader, and textures can't be picked from an array in memory. Another GPU is a class that implements `GPUDevice`, and makes its own code of a shader's `program`.
@@ -318,8 +331,8 @@ In simulators there is no Metal 4 and there are no rays, and shaders can't find 
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.2"))
-.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.2"))
+.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.3"))
+.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.3"))
 ```
 
 and `.product(name: "GPU", package: "swift-gpu")`, `"GPUMetal"`, and `"Shaders"` and `"ShaderDialect"` from swift-shaders to the target. Needs Swift 6.4 and macOS, iOS, tvOS or visionOS 27. `Tools/audit.sh` compiles all but `GPUMetal` as Embedded Swift, and makes sure that what must not compile doesn't.

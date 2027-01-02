@@ -103,5 +103,69 @@ struct FollowingTests {
         }
         #expect(try gpu.values(of: y) == [Float](repeating: 2, count: 64))
     }
+
+    /// Products that the processor has a unit for, of every kind and size that goes another way there. The shader alone has to come to the same.
+    @Test(arguments: [(1, 40, 30), (3, 64, 129), (40, 33, 50), (200, 64, 96)], [false, true]) func products(_ size: (rows: Int, inner: Int, columns: Int), isTurned: Bool) throws {
+        let (m, k, n) = size, gpu = CPUDevice(), metal = try MetalDevice()
+        func some(_ count: Int, _ by: Int) -> [Float] { (0..<count).map { Float($0 * by % 17) * 0.1 - 0.8 } }
+        func run(_ gpu: some GPUDevice, _ left: Bool, _ right: Bool) throws -> (c: [Float], change: [Float]) {
+            // Two matrices on the left, and one on the right for both.
+            let a = try gpu.makeArray(some(2 * m * (k + 3), 5)), b = try gpu.makeArray(some(k * n, 7).map { Float16($0) }), c = try gpu.makeArray(some(2 * m * (n + 1), 3))
+            let da = try gpu.makeArray(some(a.count, 4)), db = try gpu.makeArray(some(b.count, 6).map { Float16($0) }), dc = try gpu.makeArray(some(c.count, 2))
+            try gpu.performAndWait { work throws(GPUError) in
+                var directions = GPUDirections(), x = GPUMatrices(b, stride: isTurned ? k : n)
+                x.isTurned = isTurned; x.uses = 2
+                if left { directions.put(da, for: a) }
+                if right { directions.put(db, for: b) }
+                directions.put(dc, for: c)
+                try work.following(directions) { work throws(GPUError) in
+                    try work.multiply(GPUMatrices(a, stride: k + 3, matrixStride: m * (k + 3)), x, into: GPUMatrices(c, stride: n + 1, matrixStride: m * (n + 1)), rows: m, inner: k, columns: n, matrices: 2)
+                }
+            }
+            return (try gpu.values(of: c), try gpu.values(of: dc))
+        }
+        for (left, right) in [(true, false), (false, true), (true, true)] {
+            let got = try run(gpu, left, right), wanted = try run(metal, left, right)
+            for (x, y) in [(got.c, wanted.c), (got.change, wanted.change)] { #expect(zip(x, y).allSatisfy { abs($0 - $1) < 1e-3 * max(1, abs($1)) }, "\(left) \(right)") }
+        }
+    }
+
+    /// A picture that is seen through another one: both change, and what is painted in between has its changes too.
+    @Test func pictures() throws {
+        let gpu = try MetalDevice(), n = 16
+        func bytes(_ x: [Float]) -> [UInt8] { x.flatMap { v in (0..<4).map { UInt8(truncatingIfNeeded: v.bitPattern >> UInt32(8 * $0)) } } }
+        func some(_ seed: Int) -> [Float] { (0..<4 * n * n).map { Float(($0 * 7919 + seed * 104_729) % 2003) / 1001.5 - 1 } }
+        func picture(_ x: [Float]) throws(GPUError) -> GPUTexture { let t = try gpu.makeTexture(width: n, height: n, format: .rgba32Float, isWritable: true); try gpu.write(bytes(x).span, bytesPerRow: 16 * n, to: t, x: 0, y: 0, width: n, height: n); return t }
+        let start = some(1), along = some(2), zero = [Float](repeating: 0, count: 4 * n * n)
+        func run(_ h: Float, follows: Bool) throws -> (Float, Float) {
+            let from = try picture(zip(start, along).map { $0 + h * $1 }), between = try picture(zero), sum = try gpu.makeArray([Float(0)]), change = try gpu.makeArray([Float(0)])
+            func jobs(_ work: inout GPUWork<some GPUCommands>) throws(GPUError) {
+                try work.run(count: SIMD3(n, n, 1)) { t in let a = t.reads(from, as: Float.self), b = t.writes(between, as: Float.self), p = t.position.xy; b[p] = a[p] * a[p] + a.sample(float2(p) / 16, Sampler(.linear, .clamp), level: 0) }
+                try work.run(count: n * n) { t in
+                    let b = t.reads(between, as: Float.self), sum = t.shares(sum), p = uint2(t.index % uint(n), t.index / uint(n)), x = b[p]
+                    sum.atomic(0).add(dot(b.sample((float2(p) + 0.5 + x.xy) / 16, Sampler(.linear, .clamp), level: 0), x) * float(t.index % 7))
+                }
+            }
+            try gpu.performAndWait { work throws(GPUError) in
+                guard follows else { return try jobs(&work) }
+                var directions = GPUDirections()
+                try directions.put(picture(along), for: from); try directions.put(picture(zero), for: between); directions.put(change, for: sum)
+                try work.following(directions) { work throws(GPUError) in #expect(work.direction(of: from) != nil); try jobs(&work) }
+            }
+            return try (gpu.values(of: sum)[0], gpu.values(of: change)[0])
+        }
+        let (sum, change) = try run(0, follows: true), h: Float = 1 / 64, found = try (run(h, follows: false).0 - run(-h, follows: false).0) / (2 * h)
+        #expect(try abs(sum - run(0, follows: false).0) < 1e-3 * abs(sum))
+        #expect(abs(change - found) < 0.05 * abs(found), "\(change), and not \(found)")
+        // Nobody would know of its changes.
+        let (a, b) = try (picture(start), picture(zero)), v = try picture(along)
+        #expect(throws: GPUError.self) {
+            try gpu.performAndWait { work throws(GPUError) in
+                var directions = GPUDirections()
+                directions.put(v, for: a)
+                try work.following(directions) { work throws(GPUError) in try work.run(count: SIMD3(n, n, 1)) { t in let a = t.reads(a, as: Float.self), b = t.writes(b, as: Float.self), p = t.position.xy; b[p] = a[p] } }
+            }
+        }
+    }
 }
 #endif

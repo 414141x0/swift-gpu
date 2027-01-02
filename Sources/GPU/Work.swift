@@ -33,6 +33,10 @@ public struct GPUKernelDescriptor: Sendable {
     public var functions: [Shader]
     /// Whether commands use it that a shader has written.
     public var isForCommands = false
+    /// How often its SIMD groups wait in a loop until another one has done something, as for a lock, or for a number that comes from the group before.
+    public enum Waiting: Sendable { case unknown, seldom, often }
+    /// If nobody says so, the compiler looks for such loops. Whether waiting always ends is another question: see ``GPUAbilities/waiting``.
+    public var waiting = Waiting.unknown
     public init(_ shader: Shader, calling functions: [Shader] = []) { self.shader = shader; self.functions = functions }
 }
 

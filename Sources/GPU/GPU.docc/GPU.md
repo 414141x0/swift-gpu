@@ -46,6 +46,7 @@ Written where it is needed, with ``GPUWork/run(count:group:precise:named:_:)``. 
 ### Devices
 
 - ``GPUDevice``
+- ``GPUAbilities``
 - ``GPUQueue``
 - ``GPUError``
 

@@ -124,6 +124,38 @@ struct ArrayTests {
         #expect(throws: GPUError.badHandle) { try sum.scan(input: input, output: output, count: n + 1) }
     }
 
+    /// Running totals in one job: each group waits until the one before says what it has.
+    static let chain = Shader.kernel("chain", group: 32) { p in
+        let numbers = p.reads(uint.self), totals = p.shares(uint.self), ours = SIMDGroup.sum(numbers[p.index])
+        If(p.indexInGroup == 0) {
+            @Local var before: uint = 1
+            If(p.group.x > 0) {
+                @Local var rounds: uint = 0
+                Repeat({ before = totals.atomic(p.group.x - 1).load(); rounds += 1 }, while: before & 1 == 0 && rounds < 1 << 24)
+            }
+            // The lowest bit says that it is there. Whoever has waited in vain says so, and then nobody behind it waits.
+            totals.atomic(p.group.x).store(select(before & 1 == 0 || before == uint(UInt32.max), uint(UInt32.max), (before + ours * 2) | 1))
+        }
+    }
+    @Test("Groups wait for each other", arguments: Way.allCases, [GPUKernelDescriptor.Waiting.unknown, .seldom, .often])
+    func waiting(_ way: Way, _ how: GPUKernelDescriptor.Waiting) throws { try waiting(on: way.device(), how) }
+    private func waiting(on gpu: some GPUDevice, _ waiting: GPUKernelDescriptor.Waiting) throws {
+        let groups = 5000, numbers = (0..<groups * 32).map { UInt32($0 % 7) }, totals = try gpu.makeArray([UInt32](repeating: 0, count: groups).span)
+        var k = GPUKernelDescriptor(Self.chain)
+        k.waiting = waiting
+        let kernel = try gpu.makeKernel(k), x = try gpu.makeArray(numbers.span)
+        try gpu.wait(for: gpu.submit { c throws(GPUError) in try c.run(kernel, count: numbers.count, x, totals) })
+        var sum: UInt32 = 0
+        let right = (0..<groups).map { g in for i in 0..<32 { sum += numbers[g * 32 + i] }; return sum * 2 + 1 }, found = try gpu.values(of: totals)
+        if gpu.abilities.contains(.waiting) { #expect(found == right) } else { #expect(zip(found, right).allSatisfy { $0 == $1 || $0 == .max }) }
+    }
+    @Test("It says what it can do", arguments: Way.allCases)
+    func abilities(_ way: Way) throws { try abilities(on: way.device()) }
+    private func abilities(on gpu: some GPUDevice) throws {
+        let d = GPUTextureDescriptor(width: 4, height: 4, format: .rgba8)
+        if gpu.abilities.contains(.pictures) { gpu.release(try gpu.makeTexture(d)) } else { #expect(throws: GPUError.unavailable) { try gpu.makeTexture(d) } }
+    }
+
     @Test("What is released while it is taken down stays until it is done", arguments: Way.allCases)
     func releaseEarly(_ way: Way) throws { try releaseEarly(on: way.device()) }
     private func releaseEarly(on gpu: some GPUDevice) throws {

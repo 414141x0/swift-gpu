@@ -92,6 +92,8 @@ public protocol GPUValue: Sendable {
     }
     /// Where the array is whose address is at a place, and how many values it has.
     func array(at byte: Int) -> (start: UInt64, count: Int) { (word(at: byte), Int(UInt32(truncatingIfNeeded: word(at: byte + 8)))) }
+    /// Texture number `n` of all, which is at a place: by its address, or by its number if the device can't tell shaders where it is.
+    func texture(_ n: Int, at byte: Int) -> GPUTexture { let a = word(at: byte); return a != 0 ? GPUTexture(id: .max, address: a) : n < bound.count ? bound[n] : .none }
     /// Adds an array of which only this is known.
     mutating func append(array address: UInt64, count: Int, stride: Int, isLent: Bool) {
         let n = members.count
