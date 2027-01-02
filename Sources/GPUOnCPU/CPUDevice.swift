@@ -23,6 +23,7 @@ public final class CPUDevice: GPUDevice {
     public let reportsMistakes: Bool
     /// How many cores work at the same time.
     public let workers: Int
+    public var abilities: GPUAbilities { [.sums, .fastSums] }
     let memory = SharedMemory()
     private let crew = Crew()
     /// What the cores have for themselves. It stays, so that nobody has to lay it out anew.
@@ -234,6 +235,7 @@ public struct CPUCommands: GPUCommands {
     public func room(byteCount: Int, stays: Bool) throws(GPUError) -> GPUArray<UInt8> { stays ? try device.makeArray(of: UInt8.self, count: byteCount) : try device.room(byteCount: byteCount) }
     public var giveBack: (GPUArray<UInt8>) -> Void { { [device] in device.release($0) } }
     public var tellsMistakes: Bool { device.reportsMistakes }
+    public var abilities: GPUAbilities { device.abilities }
     public var hasProducts: Bool { true }
 
     /// One after the other is as good: each job has all cores anyway.

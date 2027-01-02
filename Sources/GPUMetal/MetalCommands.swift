@@ -48,6 +48,7 @@ public struct MetalCommands: GPUCommands {
     public func room(byteCount: Int, stays: Bool) throws(GPUError) -> GPUArray<UInt8> { stays ? try device.makeArray(of: UInt8.self, count: byteCount) : try device.room(byteCount: byteCount) }
     public var giveBack: (GPUArray<UInt8>) -> Void { { [device] in device.release($0) } }
     public var tellsMistakes: Bool { device.reportsMistakes }
+    public var abilities: GPUAbilities { device.abilities }
 
     public mutating func concurrently(_ body: (inout MetalCommands) throws(GPUError) -> Void) throws(GPUError) {
         if sheet.isConcurrent { return try body(&self) }

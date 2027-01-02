@@ -40,6 +40,8 @@ enum Do: UInt8 {
     case place
     // What takes longer, and has a file of its own. `x` is the `Function`.
     case function, packing, together, matrix
+    /// Sums of products: `y` of the first one is the place of its form in `Tape.forms`.
+    case addProduct, placeOfSum
     /// 64 bits: `x` is an `Op`, or a `Function` from 256 on. `k` is the type of what it takes.
     case wide
     /// Two registers of the lower and the upper halves, and back. `b` may not be there: then it is 0, or the sign of `a` if `k` has one.
@@ -61,7 +63,7 @@ struct Step {
         switch what {
         case .load: k.byteCount == 8 ? Int(n) * 2 : Int(n)
         case .fillWide, .place, .widen: 2
-        case .wide, .matrix: Int(n)
+        case .wide, .matrix, .placeOfSum: Int(n)
         default: d < 0 ? 0 : 1
         }
     }
@@ -90,6 +92,7 @@ struct Tape: Sendable {
     var threadBytes = 0, groupBytes = 0
     /// Numbers that the program brings along.
     var tables: [UInt8] = []
+    var forms: [SumForm] = []
     var texts: [String] = [], name = ""
     /// Operands of notes: type and registers.
     var notes: [(ValueType, Int32)] = []

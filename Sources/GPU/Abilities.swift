@@ -24,5 +24,9 @@ public struct GPUAbilities: OptionSet, Sendable {
     public static let corners = Self(rawValue: 1 << 5)
     /// SIMD groups that wait for each other in a loop are sure that the others go on meanwhile. Without it that works often, but nobody promises it. See ``GPUKernelDescriptor/waiting``.
     public static let waiting = Self(rawValue: 1 << 6)
+    /// SIMD groups that multiply matrices at once: `SIMDGroupSums`. Simulators don't have it.
+    public static let sums = Self(rawValue: 1 << 7)
+    /// A unit for just that in each core of the GPU, which makes it three to four times as fast for matrices of 16 bits. `swift-tensors` goes there by itself.
+    public static let fastSums = Self(rawValue: 1 << 8)
 }
 extension GPUDevice { public var abilities: GPUAbilities { [] } }

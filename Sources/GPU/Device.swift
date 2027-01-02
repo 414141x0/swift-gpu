@@ -112,6 +112,8 @@ public protocol GPUCommands {
     func following(_ kernel: GPUKernel, _ isFollowed: (GPUFollowed.Place) -> Bool) throws(GPUError) -> GPUFollowed?
     /// Whether shaders are to tell of an index that there isn't.
     var tellsMistakes: Bool { get }
+    /// What the device can do that not every one can.
+    var abilities: GPUAbilities { get }
     /// Whether ``GPUWork/multiply(_:_:into:rows:inner:columns:matrices:)`` is the best way to multiply.
     var hasProducts: Bool { get }
 }
@@ -126,6 +128,7 @@ public protocol GPUDrawing {
 }
 
 extension GPUCommands {
+    public var abilities: GPUAbilities { [] }
     public var hasProducts: Bool { false }
     public func kernel(of shader: Shader) throws(GPUError) -> GPUKernel { throw .unavailable }
     public func following(_ kernel: GPUKernel, _ isFollowed: (GPUFollowed.Place) -> Bool) throws(GPUError) -> GPUFollowed? { throw .unavailable }

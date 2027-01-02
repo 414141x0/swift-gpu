@@ -219,6 +219,8 @@ extension Tape {
             case .packing: packing(steps[at], &r)
             case .together: together(steps[at], &r, mask)
             case .matrix: matrix(steps[at], &r, memory)
+            case .addProduct: addProduct(steps[at], r.span, pointers[Int(Pointer.thread)], mask, memory)
+            case .placeOfSum: placeOfSum(steps[at], &r)
             case .wide: wide(steps[at], &r)
             case .widen: widen(steps[at], &r)
             case .lower: let (a, b) = (r[Int(steps[at].a)], r[Int(steps[at].a) + 1]); r[Int(steps[at].d)] = a.pairs(b) { vuzp1q_u32($0, $1) }

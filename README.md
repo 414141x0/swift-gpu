@@ -294,6 +294,8 @@ Most of what is here works on every GPU since M1 and A14. What doesn't is in `gp
 let shadows = gpu.abilities.contains(.rays) ? byRays : byMaps
 ```
 
+From the Apple 10 family on, each core has a unit for matrices. `.fastSums` says so, and [swift-tensors](https://github.com/414141x0/swift-tensors) uses it by itself. `MetalDevice(prefersSums: true)` takes the same ways on a GPU without such units, so you can test them on any.
+
 If groups of a kernel wait for each other, say how often, with `waiting` in its description. Then the GPU can tune for that. But only where `abilities` has `.waiting` is it sure that the others go on meanwhile.
 
 ## Looking for mistakes
@@ -331,8 +333,8 @@ In simulators there is no Metal 4 and there are no rays, and shaders can't find 
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.3"))
-.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.3"))
+.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.4"))
+.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.4"))
 ```
 
 and `.product(name: "GPU", package: "swift-gpu")`, `"GPUMetal"`, and `"Shaders"` and `"ShaderDialect"` from swift-shaders to the target. Needs Swift 6.4 and macOS, iOS, tvOS or visionOS 27. `Tools/audit.sh` compiles all but `GPUMetal` as Embedded Swift, and makes sure that what must not compile doesn't.

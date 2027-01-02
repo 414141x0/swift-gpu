@@ -405,6 +405,24 @@ struct Translation {
             tape.threadBytes = (tape.threadBytes + size - 1) / size * size
             locations[n] = Location(pointer: Tape.Pointer.thread, offset: Int32(tape.threadBytes), isOfThread: true)
             tape.threadBytes += size * Int(i.x)
+        case .sums:
+            let form = SumForm(i), each = form.rows * form.columns / 32
+            tape.threadBytes = (tape.threadBytes + 3) & ~3
+            locations[n] = Location(pointer: Tape.Pointer.thread, offset: Int32(tape.threadBytes), isOfThread: true)
+            tape.threadBytes += 4 * each
+        case .sumCount: registers[n].x = fill(UInt32(each(i)))
+        case .sumAt:
+            var l = location(i.a)
+            l.index = one(i.b); l.stride = 4
+            locations[n] = l
+        case .placeOfSum:
+            let d = make(.placeOfSum, one(i.b), x: Int32(each(i)), y: Int32(SumForm(program.instructions[i.a.index]).columns), n: 3)
+            registers[n] = [d, d + 1, d + 2, -1]
+        case .addProduct:
+            func place(_ k: Int, _ t: inout Translation) -> Int32 { let l = t.location(t.operand(i, k)); return l.pointer < 0 ? l.wide : t.pointer(l) }
+            tape.forms.append(SumForm(program.instructions[i.a.index]))
+            let left = place(0, &self), right = place(2, &self)
+            add(Step(what: .addProduct, a: one(operand(i, 1)), b: left, c: one(operand(i, 3)), e: right, f: one(operand(i, 4)), y: Int32(tape.forms.count - 1), z: location(i.a).offset, w: 1))
         case .groupRoom:
             tape.groupBytes = (tape.groupBytes + 15) & ~15
             locations[n] = Location(pointer: Tape.Pointer.group, offset: Int32(tape.groupBytes))
@@ -425,6 +443,8 @@ struct Translation {
         }
     }
 
+    /// How many sums of a SIMD group each thread has.
+    private func each(_ i: Instruction) -> Int { let f = SumForm(program.instructions[i.a.index]); return f.rows * f.columns / 32 }
     private mutating func choose(_ a: Int32, _ b: Int32, where c: Int32, isWide: Bool) -> Int32 {
         if !isWide { return make(.select, a, b, c) }
         let both = make(.widen, c, c, n: 2), d = new(2)

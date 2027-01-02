@@ -25,6 +25,7 @@ public final class MetalDevice: GPUDevice {
     private var lanes: [Lane] = []
     /// Whether it uses Metal 4.
     public let isMetal4: Bool
+    public let abilities: GPUAbilities
     /// Everything that shaders may look at. `nil` in simulators: there, Metal wants to be told anew each time, and keeps the order by itself.
     private let resident: (any MTLResidencySet)?
     private var isNew = false
@@ -73,10 +74,11 @@ public final class MetalDevice: GPUDevice {
     ///   - metal4: Whether to use Metal 4 where there is. Without it, work costs more to take down, and the results are the same.
     ///   - reportsMistakes: Whether shaders tell of an index that there isn't: whoever waits for them gets ``GPUError/badIndex(_:)`` then. Without that they take the last value there is.
     ///     It is for finding mistakes, and takes time.
+    ///   - prefersSums: Whether it says that it has ``GPUAbilities/fastSums``. Unless told otherwise it does where that is so. Say `true` to test on any GPU what was made for the newer ones, and `false` to see what they gain.
     ///   - notes: Gets each line that a shader writes with `note("…")`, and the name of that shader, some time after it ran. Without it, such lines go nowhere.
     ///   - compiled: Is told of all shaders of a kernel or a pipeline once they are ready, and how many seconds that took. So you see what made a frame late, or what became of them: `Shader`
     ///     has a program, and that has a `text`.
-    public init(_ device: (any MTLDevice)? = nil, metal4: Bool = true, reportsMistakes: Bool = false, notes: (@Sendable (_ line: String, _ shader: String) -> Void)? = nil, compiled: ((_ shaders: [Shader], _ duration: Double) -> Void)? = nil) throws(GPUError) {
+    public init(_ device: (any MTLDevice)? = nil, metal4: Bool = true, reportsMistakes: Bool = false, prefersSums: Bool? = nil, notes: (@Sendable (_ line: String, _ shader: String) -> Void)? = nil, compiled: ((_ shaders: [Shader], _ duration: Double) -> Void)? = nil) throws(GPUError) {
         guard let device = device ?? MTLCreateSystemDefaultDevice(), let nothing = device.makeBuffer(length: 2 * Self.largestStride, options: .storageModeShared) else { throw .unavailable }
         self.device = device; self.nothing = nothing; self.reportsMistakes = reportsMistakes; self.compiled = compiled
         if let notes {
@@ -91,6 +93,7 @@ public final class MetalDevice: GPUDevice {
         resident = try? device.makeResidencySet(descriptor: MTLResidencySetDescriptor())
         hasAddresses = true; isMetal4 = metal4 && device.supportsFamily(.metal4)
         #endif
+        abilities = Self.abilities(of: device, isMetal4: isMetal4, hasAddresses: hasAddresses, prefersSums: prefersSums)
         resident?.addAllocation(nothing); isNew = true
         _ = try makeQueue()
     }
@@ -130,13 +133,18 @@ public final class MetalDevice: GPUDevice {
         while spareSize > Self.mostSpare { let b = spare.removeFirst(); spareSize -= b.length; forget(b) }
     }
     private func forget(_ object: any MTLAllocation) { resident?.removeAllocation(object); isNew = true }
-    public var abilities: GPUAbilities {
+    private static func abilities(of device: any MTLDevice, isMetal4: Bool, hasAddresses: Bool, prefersSums: Bool?) -> GPUAbilities {
         var all: GPUAbilities = .pictures
         if isMetal4, device.supportsRaytracing { all.insert(.rays) }
         if device.supportsRasterizationRateMap(layerCount: 1) { all.insert(.rates) }
         if hasAddresses { all.insert(.lists) }
         if device.supportsFamily(.apple10) { all.formUnion([.extremes, .corners]) }
         if device.supportsFamily(.apple11) { all.insert(.waiting) }
+        // Simulators don't know tensors.
+        if hasAddresses, device.supportsFamily(.metal4) {
+            all.insert(.sums)
+            if prefersSums ?? device.supportsFamily(.apple10) { all.insert(.fastSums) }
+        }
         return all
     }
     func allocate(_ byteCount: Int) throws(GPUError) -> any MTLBuffer {
