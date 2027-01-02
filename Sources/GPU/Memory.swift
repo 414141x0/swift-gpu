@@ -81,3 +81,10 @@ public enum GPUError: Error, Equatable, Sendable {
     /// A shader was given an index that there isn't. Shaders only tell if the device was made for that, with `reportsMistakes: true`.
     case badIndex(String)
 }
+extension GPUError {
+    /// What a shader has told of an index that there isn't.
+    /// - Parameter array: Which of its arrays, counted from 1, or 0 for memory of its own.
+    public static func badIndex(_ shader: String, wants index: UInt32, of array: UInt32, count: UInt32, _ signature: GPUSignature) -> GPUError {
+        .badIndex("\(shader) wanted number \(index) of \(array == 0 ? "a room" : "array \(array)"), which has \(count). It gets \(signature.description).")
+    }
+}

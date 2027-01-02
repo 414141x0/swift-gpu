@@ -130,6 +130,8 @@ public struct GPUTargets: Sendable {
     public var clearStencil: UInt8? = 0
     /// What the pass keeps for each pixel while it draws. Without one, there are only the colours.
     public var tile: GPUTile?
+    /// Draws fewer pixels where nobody looks so closely. The textures are as small as it says.
+    public var rates: GPURateMap?
 
     public init(colors: [Color] = [], depth: GPUTexture? = nil) { self.colors = colors; self.depth = depth }
     public init(_ texture: GPUTexture, clearColor: SIMD4<Float>? = nil, resolve: GPUTexture? = nil, depth: GPUTexture? = nil) {

@@ -68,6 +68,8 @@ extension MetalDevice: GPURayDevice {
         var parts: [MTL4AccelerationStructureGeometryDescriptor] = [], writer = MomentWriter(device: self)
         for g in all {
             let part = try writer.describe(g.kind)
+            // Which function is asked about it while it moves: see `Meeting.place`.
+            part.intersectionFunctionTableOffset = switch g.kind { case .triangles: 0; case .boxes: 1; case .curves: 2 }
             part.opaque = g.isOpaque; part.allowDuplicateIntersectionFunctionInvocation = !g.asksOnce
             if let data = g.data { part.primitiveDataBuffer = data.range; part.primitiveDataStride = g.dataStride; part.primitiveDataElementSize = g.dataStride }
             parts.append(part)

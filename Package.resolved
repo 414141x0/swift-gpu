@@ -1,22 +1,40 @@
 {
-  "originHash" : "c2e4ec2b532a1c798d6038fce78f5ee73871d3e8aefe354a4432d8005ceafc5d",
+  "originHash" : "53cf150109541c571d553d8c8c2e6fe89edb5645032aa4644c6581f2c43cb77a",
   "pins" : [
+    {
+      "identity" : "swift-parallel",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/414141x0/swift-parallel.git",
+      "state" : {
+        "revision" : "97ad3f7e0c2cc9b28f46fd033acac831c624d00e",
+        "version" : "0.2.2"
+      }
+    },
     {
       "identity" : "swift-shaders",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/414141x0/swift-shaders.git",
       "state" : {
-        "revision" : "b28f39fb98651f1fcaf6d6d5aa8f2b796a596dae",
-        "version" : "0.2.0"
+        "revision" : "59f4bbd5e7ddf757e2a650f70e386bbb0a32eb5e",
+        "version" : "0.2.1"
+      }
+    },
+    {
+      "identity" : "swift-simd",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/414141x0/swift-simd.git",
+      "state" : {
+        "revision" : "e337c7545573ab626ee488223d027cf2d0797b7c",
+        "version" : "0.6.4"
       }
     },
     {
       "identity" : "swift-sync",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/414141x0/swift-sync",
+      "location" : "https://github.com/414141x0/swift-sync.git",
       "state" : {
-        "revision" : "caaf5fe34189416a2aa48ee43086c3d503fc1f18",
-        "version" : "0.2.1"
+        "revision" : "089b2625755258af57db67195af934806fec4aa6",
+        "version" : "0.2.2"
       }
     }
   ],

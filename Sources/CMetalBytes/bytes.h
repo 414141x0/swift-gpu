@@ -8,6 +8,13 @@
 #include <TargetConditionals.h>
 #if __has_include(<Metal/Metal.h>)
 #import <Metal/Metal.h>
+#if __has_include(<IOSurface/IOSurfaceObjC.h>)
+#import <IOSurface/IOSurfaceObjC.h>
+#endif
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <lifetimebound.h>
 #include <ptrcheck.h>
 #include <stdbool.h>
@@ -66,6 +73,48 @@ static inline void *_Nonnull __sized_by(n) metal_contents(const void *_Nonnull _
     if (offset < 0 || n < 0 || n > size || offset > size - n) __builtin_trap();
     return (char *)of.contents + offset;
 }
+/// Memory of somebody else as a buffer. It has to begin at a page, and `done` is called when nobody needs it any more.
+static inline id<MTLBuffer> _Nullable metal_adopt(id<MTLDevice> _Nonnull device, void *_Nonnull __sized_by(n) start, long n, bool tracks, void (^_Nonnull done)(void)) {
+    if (n <= 0 || (uintptr_t)start % (uintptr_t)getpagesize() != 0) return nil;
+    return [device newBufferWithBytesNoCopy:start length:(NSUInteger)n options:MTLResourceStorageModeShared | (tracks ? MTLResourceHazardTrackingModeTracked : MTLResourceHazardTrackingModeUntracked)
+                                deallocator:^(void *_Nonnull p, NSUInteger size) { (void)p; (void)size; done(); }];
+}
+/// A file as a buffer that can only be read. Pages of it come into memory when somebody looks at them, and the system can let go of them again. `found` gets the buffer and how many bytes the file has.
+static inline bool metal_map(id<MTLDevice> _Nonnull device, const void *_Nonnull __sized_by(n) path __noescape, long n, bool tracks, void (^_Nonnull __attribute__((noescape)) found)(id<MTLBuffer> _Nonnull, long)) {
+    char name[4096];
+    if (n <= 0 || n >= (long)sizeof name) return false;
+    memcpy(name, path, (size_t)n);
+    name[n] = 0;
+    int file = open(__unsafe_forge_null_terminated(const char *, name), O_RDONLY | O_CLOEXEC);
+    if (file < 0) return false;
+    struct stat s;
+    long page = getpagesize(), size = fstat(file, &s) == 0 && S_ISREG(s.st_mode) ? (long)s.st_size : 0, whole = (size + page - 1) / page * page;
+    void *start = size > 0 ? mmap(NULL, (size_t)whole, PROT_READ, MAP_PRIVATE, file, 0) : MAP_FAILED;
+    close(file);
+    if (start == MAP_FAILED) return false;
+    void *all = __unsafe_forge_bidi_indexable(void *, start, whole);
+    id<MTLBuffer> made = metal_adopt(device, all, whole, tracks, ^{ munmap(all, (size_t)whole); });
+    if (!made) { munmap(all, (size_t)whole); return false; }
+    found(made, size);
+    return true;
+}
+#if __has_include(<IOSurface/IOSurfaceObjC.h>) && !TARGET_OS_SIMULATOR
+/// The memory of a surface as a buffer. `found` gets it, where the plane begins in it, and how many bytes a row and the plane have.
+static inline bool metal_share(id<MTLDevice> _Nonnull device, IOSurface *_Nonnull surface, long plane, bool tracks, void (^_Nonnull __attribute__((noescape)) found)(id<MTLBuffer> _Nonnull, long, long, long)) {
+    bool isPlanar = surface.planeCount > 0;
+    if (plane < 0 || plane >= (isPlanar ? (long)surface.planeCount : 1)) return false;
+    long page = getpagesize(), whole = ((long)surface.allocationSize + page - 1) / page * page;
+    void *start = __unsafe_forge_bidi_indexable(void *, surface.baseAddress, whole);
+    long offset = isPlanar ? (long)((uintptr_t)[surface baseAddressOfPlaneAtIndex:(NSUInteger)plane] - (uintptr_t)surface.baseAddress) : 0;
+    long row = isPlanar ? (long)[surface bytesPerRowOfPlaneAtIndex:(NSUInteger)plane] : (long)surface.bytesPerRow, rows = isPlanar ? (long)[surface heightOfPlaneAtIndex:(NSUInteger)plane] : (long)surface.height;
+    if (offset < 0 || row <= 0 || rows <= 0 || rows > (whole - offset) / row) return false;
+    [surface incrementUseCount];
+    id<MTLBuffer> made = metal_adopt(device, start, whole, tracks, ^{ [surface decrementUseCount]; });
+    if (!made) { [surface decrementUseCount]; return false; }
+    found(made, offset, row, rows * row);
+    return true;
+}
+#endif
 /// The number by which shaders know a texture, a sampler or whatever else there is.
 static inline uint64_t metal_number(MTLResourceID n) { return n._impl; }
 

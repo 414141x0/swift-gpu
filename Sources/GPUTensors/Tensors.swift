@@ -25,6 +25,13 @@ public import Shaders
         precondition(count <= array.count, "the array is too small")
         self.init(array: array[..<count], shape: shape, strides: strides)
     }
+    /// Some of the numbers of an array, such as those of a picture whose rows have something else between them.
+    /// - Parameter strides: How many numbers one is from the next. In a row they lie without gaps, so the last one is 1.
+    public init(_ array: GPUArray<Element>, shape: InlineArray<rank, Int>, strides: InlineArray<rank, Int>) {
+        precondition(rank > 0 && strides[rank - 1] == 1, "the numbers of a row have no gaps")
+        for i in 0..<rank { precondition(shape[i] >= 0 && strides[i] >= 0, "there can't be fewer than none") }
+        self = GPUTensor(array: array, shape: shape, strides: strides).view(from: 0, shape, strides)
+    }
     public var count: Int { var n = 1; for i in 0..<rank { n *= shape[i] }; return n }
     /// Whether it has all numbers from its first to its last.
     public var isWhole: Bool { array.count == count }
@@ -35,6 +42,14 @@ public import Shaders
         var s = shape
         s[index] = range.count
         return view(from: range.lowerBound * strides[index], s, strides)
+    }
+    /// With its indices in another order. The last one stays the last, as the numbers of a row have no gaps.
+    public func ordered(_ order: InlineArray<rank, Int>) -> Self {
+        precondition(order[rank - 1] == rank - 1, "the last index stays the last")
+        var s = shape, d = strides, seen = 0
+        for i in 0..<rank { precondition(order[i] >= 0 && order[i] < rank, "there is no index \(order[i])"); s[i] = shape[order[i]]; d[i] = strides[order[i]]; seen |= 1 << order[i] }
+        precondition(seen == 1 << rank - 1, "each index has its place")
+        return Self(array: array, shape: s, strides: d)
     }
     func view<let r: Int>(from start: Int, _ shape: InlineArray<r, Int>, _ strides: InlineArray<r, Int>) -> GPUTensor<Element, r> {
         var last = 0, isEmpty = false

@@ -48,6 +48,37 @@ import Testing
         kinds[t.own] = select(hit.isHit, hit.primitive, 99)
     }
 }
+/// The same as `Inside`, at different times: the GPU calls functions for what the ray asks.
+@Kernel struct InsideWhatMoves {
+    let scene: RayScene, holes: Texture<Float16>, out: Writes<Float>, asked: Writes<UInt32>
+    func body(_ t: KernelInputs) {
+        let time = float(t.index % 5) / 4, ray = Ray(from: float3(float(t.index / 5) * 10, 0.1, 10), along: float3(0, 0, -1)).at(time: time), shift = float(t.index / 5) * 10
+        @Local var count: uint = 0
+        let hit = scene.made(of: [.triangles, .boxes, .curves]).nearest(ray) { c in
+            count += 1
+            If(c.isBox) {
+                // A ball in the middle of a box that goes from 0 to 4.
+                let from = c.origin - float3(shift, 0, time * 4), b = dot(from, c.direction), d = b * b - dot(from, from) + 0.25
+                If(d > 0) { c.accept(at: -b - sqrt(d)) }
+            } else: { If(!c.isTriangle || holes.read(uint2(c.primitive, 0)).r > 0.5) { c.accept() } }
+        }
+        out[t.own] = select(hit.isHit, hit.distance, -1)
+        asked[t.own] = count
+    }
+}
+/// A pixel that asks, and a corner that does.
+@Drawing struct Shadow {
+    let scene: RayScene, time: float
+    struct Corner: Varyings { var isSeen = float(); mutating func visit(_ v: inout VaryingVisitor) { v.flat(&isSeen) } }
+    func corner(_ v: VertexInputs) -> (float4, Corner) {
+        let isSeen = scene.isBlocked(Ray(from: float3(4, 4, 10), along: float3(0, 0, -1)).at(time: time)) { c in c.accept() }
+        return (float4(float2(float(v.vertex & 1), float(v.vertex >> 1)) * 4 - 1, 0, 1), Corner(isSeen: float(isSeen)))
+    }
+    func pixel(_ p: FragmentInputs, _ k: Corner) -> float4 {
+        let ray = Ray(from: float3(p.position.xy, 10), along: float3(0, 0, -1)).at(time: time)
+        return select(scene.isBlocked(ray) { c in If(c.nearness.x > 0.25) { c.accept() } }, float4(1, k.isSeen, 0, 1), float4(0, k.isSeen, 1, 1))
+    }
+}
 @Kernel struct Towns {
     let scene: RaySceneOfScenes<3>, out: Writes<UInt32>
     func body(_ t: KernelInputs) {
@@ -155,6 +186,38 @@ import Testing
         try gpu.submit { c throws(GPUError) in try c.build(other) }
         try await gpu.run(moving(count: 5, scene: other, out: out))
         #expect(try gpu.values(of: out) == [10, 8, 6, 4, 2])
+    }
+    @Test("A ray asks about what moves") func askedWhileMoving() async throws {
+        let gpu = try MetalDevice(), inside = try gpu.makeKernel(InsideWhatMoves.self), out = try gpu.makeArray(of: Float.self, count: 15), asked = try gpu.makeArray(of: UInt32.self, count: 15)
+        func box(_ z: Float) throws -> GPUArray<RayBox> { try gpu.makeArray([RayBox(from: [-0.5, -0.5, z - 0.5], to: [0.5, 0.5, z + 0.5])]) }
+        func wall(_ z: Float) throws -> GPUPlaces { try GPUPlaces(gpu.makeArray(Self.square.map { $0 + [-0.5, -0.5, z] } + Self.square.map { $0 + [-0.5, -0.5, z + 1] })) }
+        func wire(_ z: Float) throws -> GPUPlaces { try GPUPlaces(gpu.makeArray([[0, -3, z], [0, -1, z], [0, 1, z], [0, 3, z]] as [SIMD3<Float>])) }
+        let numbers = try gpu.makeArray([0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7] as [UInt32]), radii = try gpu.makeArray([0.25, 0.25, 0.25, 0.25] as [Float])
+        let ball = try await gpu.rayShape(of: .boxes(box(0), moving: [box(4)])), walls = try await gpu.rayShape(of: .triangles(wall(0), indices: .large(numbers), moving: [wall(4)]).open)
+        let wires = try await gpu.rayShape(of: .curves(wire(0), radii: radii, starts: gpu.makeArray([0] as [UInt32]), moving: [(wire(4), radii)]).open)
+        let scene = try gpu.rayScene(of: [RayInstance(ball), RayInstance(walls, at: RayPlace(at: [10, 0, 0])), RayInstance(wires, at: RayPlace(at: [20, 0, 0]))])
+        // The two nearer triangles have holes.
+        let holes = try gpu.makeTexture(width: 4, height: 1, format: .r8); try gpu.write(([255, 255, 0, 0] as [UInt8]).span.bytes, bytesPerRow: 4, to: holes, x: 0, y: 0, width: 4, height: 1)
+        try await gpu.run(inside(count: 15, scene: scene, holes: holes, out: out, asked: asked))
+        let far = try gpu.values(of: out), how = try gpu.values(of: asked)
+        for i in 0..<5 {
+            let z = Float(i)
+            #expect(abs(far[i] - (10 - z - Float(0.25 - 0.01).squareRoot())) < 1e-4, "ball at \(z): \(far[i])")
+            #expect(abs(far[5 + i] - (10 - z)) < 1e-4, "wall at \(z): \(far[5 + i])")
+            #expect(abs(far[10 + i] - (10 - z - 0.25)) < 1e-3, "wire at \(z): \(far[10 + i])")
+        }
+        #expect(how[5..<10].allSatisfy { $0 == 2 }, "\(how)")
+
+        // In a picture: a triangle goes from the left of it to the right, and both the corners and the pixels ask.
+        let shadow = try gpu.makePipeline(Shadow.self, target: .rgba8), picture = try gpu.makeTexture(width: 8, height: 8, format: .rgba8)
+        func flat(_ x: Float) throws -> GPUPlaces { try GPUPlaces(gpu.makeArray([[x, 0, 0], [x + 8, 0, 0], [x, 8, 0]] as [SIMD3<Float>])) }
+        let goes = try gpu.rayScene(of: [RayInstance(try await gpu.rayShape(of: .triangles(flat(-8), moving: [flat(8)]).open))])
+        for (time, red, isSeen) in [(Float(0), 0..<1, false), (0.5, 15..<30, true), (1, 0..<1, false)] {
+            try await gpu.finish(gpu.submit { c throws(GPUError) in try c.draw(into: picture, clearColor: .zero) { d throws(GPUError) in try d.draw(shadow(count: 3, scene: goes, time: time)) } })
+            let pixels = try gpu.pixels(of: picture)
+            #expect(red.contains(stride(from: 0, to: 256, by: 4).count { pixels[$0] == 255 }), "\(time)")
+            #expect(stride(from: 1, to: 256, by: 4).allSatisfy { (pixels[$0] == 255) == isSeen }, "\(time)")
+        }
     }
     @Test("Scenes of scenes") func towns() async throws {
         let gpu = try MetalDevice(), towns = try gpu.makeKernel(Towns.self), out = try gpu.makeArray(of: UInt32.self, count: 3)

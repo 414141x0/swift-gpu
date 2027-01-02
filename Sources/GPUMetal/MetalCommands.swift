@@ -93,9 +93,11 @@ public struct MetalCommands: GPUCommands {
         for c in targets.colors { colors.append((try device.textures.find(c.texture.id).texture, try c.resolve.map { r throws(GPUError) in try device.textures.find(r.id).texture }, c.clear)) }
         let depth = try targets.depth.map { d throws(GPUError) in try device.textures.find(d.id) }
         guard let first = colors.first?.0 ?? depth?.texture else { throw .failed }
-        let e = try sheet.draws(Targets(colors: colors, depth: depth.map { ($0.texture, $0.format == .depth32FloatStencil8) }, clearDepth: targets.clearDepth, clearStencil: targets.clearStencil, tile: targets.tile))
+        let rates = try targets.rates.map { r throws(GPUError) in try device.rateMaps.find(r.id) }, width = targets.rates?.width ?? first.width, height = targets.rates?.height ?? first.height
+        if let r = targets.rates, r.drawn.contains(where: { $0.x > first.width || $0.y > first.height }) { throw .badArguments("The texture has \(first.width) × \(first.height) pixels, and the rates want \(r.drawn[0].x) × \(r.drawn[0].y).") }
+        let e = try sheet.draws(Targets(colors: colors, depth: depth.map { ($0.texture, $0.format == .depth32FloatStencil8) }, clearDepth: targets.clearDepth, clearStencil: targets.clearStencil, tile: targets.tile, rates: rates))
         defer { sheet.end() }
-        var drawing = MetalDrawing(device: device, sheet: sheet, encoder: e, pen: pen, width: first.width, height: first.height, hasDepth: depth != nil, tile: targets.tile)
+        var drawing = MetalDrawing(device: device, sheet: sheet, encoder: e, pen: pen, width: width, height: height, hasDepth: depth != nil, tile: targets.tile)
         defer { pen = drawing.pen }
         try body(&drawing)
     }

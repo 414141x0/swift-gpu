@@ -11,6 +11,7 @@ public import IOSurface
 #endif
 public import Metal
 public import ShaderCommands
+import ShaderIR
 public import Shaders
 import Sync
 
@@ -30,7 +31,7 @@ public final class MetalDevice: GPUDevice {
     /// Temporary memory is among the arrays, but nobody can give it back.
     var buffers = Table<(buffer: any MTLBuffer, isTemporary: Bool)>(), textures = Table<(texture: any MTLTexture, format: GPUPixelFormat)>()
     var pipelines = Table<Pipeline>(), kernels = Table<Kernel>(), tileKernels = Table<Pipeline>()
-    var lists = Table<any MTLIndirectCommandBuffer>(), functionTables = Table<any MTLVisibleFunctionTable>(), rayTargets = Table<RayTargetInMemory>()
+    var lists = Table<any MTLIndirectCommandBuffer>(), functionTables = Table<any MTLVisibleFunctionTable>(), rayTargets = Table<RayTargetInMemory>(), rateMaps = Table<any MTLRasterizationRateMap>()
     /// Whether shaders find textures by their numbers. They don't in simulators.
     let hasAddresses: Bool
 
@@ -38,7 +39,9 @@ public final class MetalDevice: GPUDevice {
     var isResident: Bool { resident != nil }
 
     /// What was released while the GPU may have worked with it.
-    private var released: [(end: Moment, object: any MTLAllocation)] = []
+    private var released: [(end: Moment, object: any MTLAllocation, isOurs: Bool)] = []
+    /// The buffers whose memory belongs to somebody else. They are never used for anything else.
+    private var adopted: Set<UInt32> = []
     /// Arrays that nobody has any more, for the next that need as much. It saves telling Metal of them each time. The oldest come first.
     private var spare: [any MTLBuffer] = [], spareSize = 0
     private static let mostSpare = 64 << 20
@@ -111,13 +114,13 @@ public final class MetalDevice: GPUDevice {
 
     func keep(_ object: any MTLAllocation) { resident?.addAllocation(object); isNew = true }
     /// Lets go of something once the GPU is done with everything that was submitted.
-    func drop(_ object: any MTLAllocation) { released.append((end, object)); clean() }
+    func drop(_ object: any MTLAllocation, isOurs: Bool = true) { released.append((end, object, isOurs)); clean() }
     private func clean() {
         if released.isEmpty { return }
         let now = now
         released.removeAll { r in
             if !r.end.isOver(now) { return false }
-            if let b = r.object as? any MTLBuffer, b.length <= Self.mostSpare / 2 { spare.append(b); spareSize += b.length } else { forget(r.object) }
+            if r.isOurs, let b = r.object as? any MTLBuffer, b.length <= Self.mostSpare / 2 { spare.append(b); spareSize += b.length } else { forget(r.object) }
             return true
         }
         while spareSize > Self.mostSpare { let b = spare.removeFirst(); spareSize -= b.length; forget(b) }
@@ -139,6 +142,31 @@ public final class MetalDevice: GPUDevice {
         let made = try allocate(size)
         return GPUArray(id: buffers.insert((made, false)), pointer: GPUPointer(rawValue: made.gpuAddress), count: count)
     }
+    public func makeArray(mapping path: String) throws(GPUError) -> GPUArray<UInt8> {
+        var made: GPUArray<UInt8>?
+        _ = metal_map(device, path.utf8Span.span.bytes, !isResident) { buffer, size in made = self.adopt(buffer, 0, size) }
+        guard let made else { throw .badArguments("There is no file \(path), or nothing in it.") }
+        return made
+    }
+    private func adopt(_ buffer: any MTLBuffer, _ offset: Int, _ count: Int) -> GPUArray<UInt8> {
+        keep(buffer)
+        let id = buffers.insert((buffer, false))
+        adopted.insert(id)
+        return GPUArray(id: id, byteOffset: offset, pointer: GPUPointer(rawValue: buffer.gpuAddress + UInt64(offset)), count: count)
+    }
+    #if canImport(IOSurface) && !targetEnvironment(simulator)
+    /// The memory of a surface as an array, which other programs and the system can see as well. Nothing is copied.
+    ///
+    ///     let (bytes, row) = try gpu.makeArray(sharing: frame, plane: 0)
+    ///     let light = GPUTensor(bytes, shape: [height, width], strides: [row, 1])          // a picture as a tensor
+    /// - Returns: The bytes of the plane, and how far a row is from the next.
+    public func makeArray(sharing surface: IOSurface, plane: Int = 0) throws(GPUError) -> (array: GPUArray<UInt8>, bytesPerRow: Int) {
+        var made: (GPUArray<UInt8>, Int)?
+        _ = metal_share(device, surface, plane, !isResident) { buffer, offset, row, size in made = (self.adopt(buffer, offset, size), row) }
+        guard let made else { throw .badHandle }
+        return made
+    }
+    #endif
     public func write(_ bytes: RawSpan, to array: GPUArray<UInt8>) throws(GPUError) {
         guard bytes.byteCount <= array.count, metal_write(try buffers.find(array.id).buffer, array.byteOffset, bytes) else { throw .badHandle }
     }
@@ -187,7 +215,7 @@ public final class MetalDevice: GPUDevice {
     /// Where shaders look instead of into an array without values. What they write goes somewhere else than where they read, which stays zero.
     func nowhere(isWritten: Bool) -> UInt64 { nothing.gpuAddress + UInt64(isWritten ? Self.largestStride : 0) }
     func place<T>(_ a: GPUArray<T>) throws(GPUError) -> Place { Place(buffer: try buffers.find(a.id).buffer, offset: a.byteOffset, address: a.pointer.rawValue) }
-    public func release<T>(_ array: GPUArray<T>) { if let b = try? buffers.find(array.id), !b.isTemporary { _ = buffers.remove(array.id); drop(b.buffer) } }
+    public func release<T>(_ array: GPUArray<T>) { if let b = try? buffers.find(array.id), !b.isTemporary { _ = buffers.remove(array.id); drop(b.buffer, isOurs: adopted.remove(array.id) == nil) } }
 
     // MARK: - Textures
 
@@ -216,7 +244,8 @@ public final class MetalDevice: GPUDevice {
         return d
     }
     private func add(_ texture: any MTLTexture, _ format: GPUPixelFormat) -> GPUTexture {
-        keep(texture)
+        // What is only there while a pass draws is in no memory that anybody could keep.
+        if texture.storageMode != .memoryless { keep(texture) }
         return GPUTexture(id: textures.insert((texture, format)), address: hasAddresses ? metal_number(texture.gpuResourceID) : 0)
     }
     /// Lets shaders and draws use a texture that somebody else has made, such as that of a window. Release it when that frame is submitted.
@@ -290,12 +319,13 @@ public final class MetalDevice: GPUDevice {
     /// - Parameters:
     ///   - called: Functions that they may call by number.
     ///   - isForCommands: Whether commands use them that a shader has written. Nobody tells those where to tell of mistakes.
-    private func functions(_ given: [Shader], calling called: [Shader] = [], isForCommands: Bool = false) throws(GPUError) -> (functions: [any MTLFunction], program: Program) {
+    private func functions(_ given: [Shader], calling called: [Shader] = [], isForCommands: Bool = false) throws(GPUError) -> (functions: [Made], program: Program) {
         let reportsMistakes = reportsMistakes && !isForCommands, shaders = reportsMistakes ? given.map { $0.telling } : given
         let signature = try GPUSignature(shaders), names = shaders.map { $0.program.name }.joined(separator: " and ")
         for f in shaders.flatMap({ $0.program.fields }) where f.stride > Self.largestStride { throw .badShader("\(names): one value of an array has \(f.stride) bytes, and can have \(Self.largestStride).") }
-        var all: [any MTLFunction] = []
-        for s in shaders { all.append(try function(s)) }
+        var all: [Made] = []
+        for s in shaders { all.append(try make(s)) }
+        if isForCommands, all.contains(where: { !$0.called.isEmpty }) { throw .badShader("\(names): rays that ask while something moves can't be in what a shader commands.") }
         var report: Place?
         if reportsMistakes {
             let words = try makeArray(of: UInt32.self, count: 4)
@@ -304,46 +334,64 @@ public final class MetalDevice: GPUDevice {
         }
         var program = Program(signature: signature, rooms: Self.rooms(shaders), report: report, names: names)
         for f in called {
-            guard program.functions.updateValue(try function(f), forKey: f.program.name) == nil else { throw .badShader("\(names): two of the functions are called \(f.program.name)") }
+            guard program.functions.updateValue(try make(f).main, forKey: f.program.name) == nil else { throw .badShader("\(names): two of the functions are called \(f.program.name)") }
         }
         return (all, program)
     }
     /// Each has a library of its own, so that it doesn't matter if two have the same name.
-    private func function(_ s: Shader) throws(GPUError) -> any MTLFunction {
-        let bytes = AIR.library([s.program])
-        var why = "it isn't there"
-        guard let f = metal_library(device, bytes.span.bytes, { why = $0 })?.makeFunction(name: s.program.name) else { throw .badShader("\(s.program.name): \(why)") }
-        return f
+    private func make(_ s: Shader) throws(GPUError) -> Made {
+        let parts = s.program.split(), bytes = AIR.library(parts)
+        var why = "it isn't there", all: [any MTLFunction] = []
+        let library = metal_library(device, bytes.span.bytes) { why = $0 }
+        for p in parts { guard let f = library?.makeFunction(name: p.name) else { throw .badShader("\(p.name): \(why)") }; all.append(f) }
+        return Made(main: all[0], called: zip(parts, all).compactMap { p, f in p.meeting.map { ($0.place, f) } })
+    }
+    /// Writes down where the functions are that the GPU calls on the way of rays. `find` knows them by the number of their shader.
+    private func note(_ all: [Made], in p: inout Program, _ find: (Int, any MTLFunction) -> (any MTLFunctionHandle)?) throws(GPUError) {
+        if all.allSatisfy({ $0.called.isEmpty }) { return }
+        var numbers = [UInt64](repeating: 0, count: Meeting.mostPlaces)
+        for (n, m) in all.enumerated() { for c in m.called { guard let h = find(n, c.function) else { throw .badShader("\(p.names): the GPU can't call \(c.function.name)") }; numbers[c.place] = metal_number(h.gpuResourceID) } }
+        p.called = try place(makeArray(numbers.span))
     }
     private static func rooms(_ all: [Shader]) -> [Int] {
         var rooms: [Int] = []
         for s in all { for (i, n) in s.program.tileRooms { while rooms.count <= i { rooms.append(0) }; rooms[i] = max(rooms[i], n) } }
         return rooms
     }
-    private static func linked(_ p: Program) -> MTLLinkedFunctions { let l = MTLLinkedFunctions(); l.functions = Array(p.functions.values); return l }
+    /// What a shader can call besides itself, if there is anything.
+    private static func linked(_ m: Made, _ p: Program? = nil) -> MTLLinkedFunctions? {
+        if m.called.isEmpty, p?.functions.isEmpty ?? true { return nil }
+        let l = MTLLinkedFunctions()
+        l.functions = m.called.map { $0.function } + (p.map { Array($0.functions.values) } ?? [])
+        return l
+    }
     public func makePipeline(_ p: GPUPipelineDescriptor) throws(GPUError) -> GPUPipeline {
-        let (all, program) = try functions(p.shaders, calling: p.functions, isForCommands: p.isForCommands), fragment = p.fragment == nil ? nil : all.last
+        var (all, program) = try functions(p.shaders, calling: p.functions, isForCommands: p.isForCommands)
+        let fragment = p.fragment == nil ? nil : all.last
         let state: any MTLRenderPipelineState
         switch p.corners {
         case .mesh(let mesh, let object):
             let d = MTLMeshRenderPipelineDescriptor()
-            if let object { d.objectFunction = all[0]; d.maxTotalThreadsPerObjectThreadgroup = max(object.program.group, 1); d.payloadMemoryLength = object.program.payloadBytes }
-            d.meshFunction = all[object == nil ? 0 : 1]; d.fragmentFunction = fragment
+            if let object { d.objectFunction = all[0].main; if let l = Self.linked(all[0]) { d.objectLinkedFunctions = l }; d.maxTotalThreadsPerObjectThreadgroup = max(object.program.group, 1); d.payloadMemoryLength = object.program.payloadBytes }
+            let makes = all[object == nil ? 0 : 1]
+            d.meshFunction = makes.main; if let l = Self.linked(makes) { d.meshLinkedFunctions = l }; d.fragmentFunction = fragment?.main
+            if let fragment, let l = Self.linked(fragment, program) { d.fragmentLinkedFunctions = l }
             d.maxTotalThreadsPerMeshThreadgroup = max(mesh.program.group, 1)
             describe(d.colorAttachments, p)
             if let depth = p.depth { d.depthAttachmentPixelFormat = depth.metal; if depth == .depth32FloatStencil8 { d.stencilAttachmentPixelFormat = depth.metal } }
             d.rasterSampleCount = max(p.sampleCount, 1); d.supportIndirectCommandBuffers = p.isForCommands
-            if !program.functions.isEmpty { d.fragmentLinkedFunctions = Self.linked(program) }
             do { state = try device.makeRenderPipelineState(descriptor: d, options: []).0 } catch { throw .badShader("\(program.names): \(error.localizedDescription)") }
+            try note(all, in: &program) { n, f in state.functionHandle(function: f, stage: n == all.count - 1 && fragment != nil ? .fragment : n == 0 && object != nil ? .object : .mesh) }
             return GPUPipeline(id: pipelines.insert(Pipeline(state, program, (mesh, object))), address: p.isForCommands ? metal_number(state.gpuResourceID) : 0)
         case .vertex:
             let d = MTLRenderPipelineDescriptor()
-            d.vertexFunction = all[0]; d.fragmentFunction = fragment
+            d.vertexFunction = all[0].main; if let l = Self.linked(all[0]) { d.vertexLinkedFunctions = l }; d.fragmentFunction = fragment?.main
+            if let fragment, let l = Self.linked(fragment, program) { d.fragmentLinkedFunctions = l }
             describe(d.colorAttachments, p)
             if let depth = p.depth { d.depthAttachmentPixelFormat = depth.metal; if depth == .depth32FloatStencil8 { d.stencilAttachmentPixelFormat = depth.metal } }
             d.rasterSampleCount = max(p.sampleCount, 1); d.supportIndirectCommandBuffers = p.isForCommands
-            if !program.functions.isEmpty { d.fragmentLinkedFunctions = Self.linked(program) }
             do { state = try device.makeRenderPipelineState(descriptor: d) } catch { throw .badShader("\(program.names): \(error.localizedDescription)") }
+            try note(all, in: &program) { n, f in state.functionHandle(function: f, stage: n == 0 ? .vertex : .fragment) }
             return GPUPipeline(id: pipelines.insert(Pipeline(state, program, nil)), address: p.isForCommands ? metal_number(state.gpuResourceID) : 0)
         }
     }
@@ -359,12 +407,15 @@ public final class MetalDevice: GPUDevice {
         }
     }
     public func makeKernel(_ k: GPUKernelDescriptor) throws(GPUError) -> GPUKernel {
-        let (all, program) = try functions([k.shader], calling: k.functions, isForCommands: k.isForCommands), shader = k.shader, d = MTLComputePipelineDescriptor()
-        d.computeFunction = all[0]; d.supportIndirectCommandBuffers = k.isForCommands
-        if !program.functions.isEmpty { d.linkedFunctions = Self.linked(program) }
+        var (all, program) = try functions([k.shader], calling: k.functions, isForCommands: k.isForCommands)
+        let shader = k.shader, d = MTLComputePipelineDescriptor()
+        d.computeFunction = all[0].main; if let l = Self.linked(all[0], program) { d.linkedFunctions = l }; d.supportIndirectCommandBuffers = k.isForCommands
+        // So the compiler leaves room for all of them.
+        d.maxTotalThreadsPerThreadgroup = shader.program.group
         let state: any MTLComputePipelineState
         do { state = try device.makeComputePipelineState(descriptor: d, options: []).0 } catch { throw .badShader("\(program.names): \(error.localizedDescription)") }
         guard shader.program.group <= state.maxTotalThreadsPerThreadgroup else { throw .badShader("\(program.names): only \(state.maxTotalThreadsPerThreadgroup) threads fit in a group, not \(shader.program.group).") }
+        try note(all, in: &program) { _, f in state.functionHandle(function: f) }
         return GPUKernel(id: kernels.insert(Kernel(state, program, group: shader.program.group)), address: k.isForCommands ? metal_number(state.gpuResourceID) : 0)
     }
     /// Finds the kernel of a shader, or makes it. Those that nobody has wanted for a long time are forgotten when there are too many.
@@ -494,11 +545,14 @@ extension MetalDevice: GPUTileDevice {
         #if targetEnvironment(simulator)
         throw .unavailable
         #else
-        let (all, program) = try functions([shader]), d = MTLTileRenderPipelineDescriptor()
-        d.tileFunction = all[0]; d.threadgroupSizeMatchesTileSize = true; d.rasterSampleCount = max(sampleCount, 1)
+        var (all, program) = try functions([shader])
+        let d = MTLTileRenderPipelineDescriptor()
+        d.tileFunction = all[0].main; if let l = Self.linked(all[0]) { d.linkedFunctions = l }; d.threadgroupSizeMatchesTileSize = true; d.rasterSampleCount = max(sampleCount, 1)
         for (i, f) in targets.enumerated() { d.colorAttachments[i].pixelFormat = f.metal }
-        let made: Pipeline
-        do { made = Pipeline(try device.makeRenderPipelineState(tileDescriptor: d, options: []).0, program, nil) } catch { throw .badShader("\(program.names): \(error.localizedDescription)") }
+        let state: any MTLRenderPipelineState
+        do { state = try device.makeRenderPipelineState(tileDescriptor: d, options: []).0 } catch { throw .badShader("\(program.names): \(error.localizedDescription)") }
+        try note(all, in: &program) { _, f in state.functionHandle(function: f, stage: .tile) }
+        let made = Pipeline(state, program, nil)
         made.isForTiles = true; made.tileThreads = shader.program.group
         return GPUTileKernel(id: tileKernels.insert(made))
         #endif

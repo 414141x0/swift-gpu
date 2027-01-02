@@ -28,6 +28,8 @@ public protocol GPUValue: Sendable {
     /// Which of its words say where an array is that has nothing in it. The device has a place for shaders to look at instead.
     @usableFromInline var empty: UInt64 = 0
     @inlinable public var emptyWords: UInt64 { empty }
+    /// Which of its words say where an array is.
+    @usableFromInline var arrays: UInt64 = 0
     /// The textures, for a device that can't tell shaders where they are.
     @usableFromInline var bound: [GPUTexture] = []
     @inlinable public var textures: [GPUTexture] { bound }
@@ -82,6 +84,7 @@ public protocol GPUValue: Sendable {
     }
     @inlinable mutating func append<T>(array a: GPUArray<T>) {
         put(a.pointer.rawValue, size: 8, alignment: 8)
+        arrays |= 1 &<< UInt64((used &- 8) >> 3)
         if a.count == 0 { empty |= 1 &<< UInt64((used &- 8) >> 3) }
         put(UInt32(truncatingIfNeeded: min(a.count, Int(UInt32.max))), size: 4, alignment: 4)
         members.append(GPUShape.array, stride: MemoryLayout<T>.stride)

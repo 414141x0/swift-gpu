@@ -1,3 +1,5 @@
+import Foundation
+import IOSurface
 // Arrays with several indices.
 
 #if canImport(Metal)
@@ -65,3 +67,48 @@ import Testing
     }
 }
 #endif
+
+@Suite struct SharingTests {
+    let gpu: MetalDevice
+    init() throws { gpu = try MetalDevice(reportsMistakes: true) }
+    /// Adds up rows of numbers.
+    static func sums(_ x: GPUTensor<UInt8, 2>, _ y: GPUTensor<UInt32, 1>) -> (inout GPUWork<MetalCommands>) throws(GPUError) -> Void {
+        { work throws(GPUError) in
+            try work.run(count: x.shape[0], group: 1) { t in
+                let x = t.reads(x), y = t.shares(y), row = t.index
+                @Local var sum = uint()
+                For(0..<x.shape[1]) { sum += uint(x[row, $0]) }
+                y[row] = sum
+            }
+        }
+    }
+    @Test("A file is an array") func files() async throws {
+        let path = NSTemporaryDirectory() + "swift-gpu-\(UInt64.random(in: 0...UInt64.max))", numbers = (0..<70_000).map { UInt8(truncatingIfNeeded: $0 * 7) }
+        try Data(numbers).write(to: URL(filePath: path))
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let file = try gpu.makeArray(mapping: path), sums = try gpu.makeTensor(of: UInt32.self, [7])
+        #expect(file.count == 70_000)
+        try await gpu.perform(Self.sums(GPUTensor(file, shape: [7, 10_000]), sums))
+        #expect(try gpu.values(of: sums.array) == (0..<7).map { r in numbers[(r * 10_000)..<((r + 1) * 10_000)].reduce(0) { $0 + UInt32($1) } })
+        #expect(try gpu.withContents(of: file) { $0[69_999] } == numbers[69_999])
+        // What was lent isn't used for anything else.
+        gpu.release(file)
+        let next = try gpu.makeArray(of: UInt8.self, count: 81_920)
+        try gpu.write([UInt8](repeating: 1, count: 81_920), to: next)
+        #expect(throws: GPUError.self) { try gpu.makeArray(mapping: path + "-no") }
+    }
+    @Test("A surface is an array") func surfaces() async throws {
+        let (width, height) = (33, 5)
+        let surface = try #require(IOSurface(properties: [.width: width, .height: height, .bytesPerElement: 1, .pixelFormat: 0x4C303038 as UInt32]))
+        surface.lock(options: [], seed: nil)
+        for y in 0..<height { for x in 0..<width { unsafe surface.baseAddress.storeBytes(of: UInt8(x + y), toByteOffset: y * surface.bytesPerRow + x, as: UInt8.self) } }
+        surface.unlock(options: [], seed: nil)
+        let (bytes, row) = try gpu.makeArray(sharing: surface), sums = try gpu.makeTensor(of: UInt32.self, [height]), picture = GPUTensor(bytes, shape: [height, width], strides: [row, 1])
+        #expect(row == surface.bytesPerRow && row >= width)
+        try await gpu.perform(Self.sums(picture, sums))
+        #expect(try gpu.values(of: sums.array) == (0..<height).map { y in UInt32((0..<width).reduce(0) { $0 + $1 + y }) })
+        // The other way: what a job writes is in the surface.
+        try await gpu.perform { work throws(GPUError) in try work.run(count: picture) { t in let y = t.writes(picture); y[t.own] = uchar(t.position.x * 2 + t.position.y) } }
+        #expect(unsafe surface.baseAddress.load(fromByteOffset: 4 * row + 32, as: UInt8.self) == 68)
+    }
+}

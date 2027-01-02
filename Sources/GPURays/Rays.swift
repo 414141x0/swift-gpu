@@ -87,8 +87,9 @@ public struct GPURayGeometry: Sendable {
     /// - Parameters:
     ///   - starts: With which point each part begins.
     ///   - isFlat: Whether they are ribbons that always face the ray, which is quicker, and not tubes.
-    public static func curves(_ points: GPUPlaces, radii: GPUArray<Float>, starts: GPUArray<UInt32>, _ curve: GPUCurve = .through, isFlat: Bool = false, ends: GPUCurveEnd = .open) -> Self {
-        Self(.curves([points], radii: [radii], starts: starts, curve, isFlat: isFlat, ends: ends))
+    ///   - moving: Where the points are later on, and how thick.
+    public static func curves(_ points: GPUPlaces, radii: GPUArray<Float>, starts: GPUArray<UInt32>, _ curve: GPUCurve = .through, isFlat: Bool = false, ends: GPUCurveEnd = .open, moving: [(points: GPUPlaces, radii: GPUArray<Float>)] = []) -> Self {
+        Self(.curves([points] + moving.map { $0.points }, radii: [radii] + moving.map { $0.radii }, starts: starts, curve, isFlat: isFlat, ends: ends))
     }
     public var open: Self { var g = self; g.isOpaque = false; return g }
     public func with<T>(_ values: GPUArray<T>) -> Self { var g = self; g.data = values.bound(to: UInt8.self); g.dataStride = MemoryLayout<T>.stride; return g }

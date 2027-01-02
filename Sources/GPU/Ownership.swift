@@ -203,7 +203,11 @@ extension GPUDevice {
         meanwhile()
         try wait(for: ticket)
     }
-    @inlinable func start(_ record: (inout GPUWork<Commands>) throws(GPUError) -> Void) throws(GPUError) -> GPUTicket {
+    /// The same without waiting: gives a ticket to wait for. So there is work for the GPU already when it is done with what it has.
+    ///
+    ///     let first = try gpu.start(step), second = try gpu.start(step)
+    ///     try await gpu.finish(first)                     // what it made can be read, while the GPU is at the second
+    @inlinable public func start(_ record: (inout GPUWork<Commands>) throws(GPUError) -> Void) throws(GPUError) -> GPUTicket {
         try submit { c throws(GPUError) in
             try c.concurrently { c throws(GPUError) in
                 var work = GPUWork(c)

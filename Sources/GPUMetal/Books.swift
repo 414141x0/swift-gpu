@@ -152,6 +152,9 @@ struct Pen {
     }
 }
 
+/// A shader as Metal knows it, and the functions that the GPU calls on the way of its rays, each with its place among them.
+struct Made { let main: any MTLFunction, called: [(place: Int, function: any MTLFunction)] }
+
 /// The shaders of a pipeline or a kernel, as far as both are the same.
 struct Program {
     let signature: GPUSignature
@@ -161,6 +164,11 @@ struct Program {
     var functions: [String: any MTLFunction] = [:]
     /// Where they tell of an index that there isn't, if they do.
     let report: Place?, names: String
+    /// Where the GPU finds the functions that it calls on the way of their rays, if there are any.
+    var called: Place?
+
+    /// Where the GPU looks for what isn't an argument: a place, and its number.
+    var others: [(place: Place, number: Int)] { (report.map { [($0, 1)] } ?? []) + (called.map { [($0, 2)] } ?? []) }
 
     /// What went wrong, if anything did since somebody asked.
     func mistake() -> GPUError? {
@@ -171,7 +179,7 @@ struct Program {
         let (array, index, count) = (words[1], words[2], words[3])
         let none = InlineArray<4, UInt32>(repeating: 0)
         _ = metal_write(report.buffer, report.offset, none.span.bytes)
-        return .badIndex("\(names) wanted number \(index) of \(array == 0 ? "a room" : "array \(array)"), which has \(count). It gets \(signature.description).")
+        return .badIndex(names, wants: index, of: array, count: count, signature)
     }
 }
 final class Pipeline {

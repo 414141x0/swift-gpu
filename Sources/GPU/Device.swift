@@ -24,6 +24,8 @@ public protocol GPUDevice: AnyObject {
     func temporary(byteCount: Int) throws(GPUError) -> GPUArray<UInt8>
     /// Reads or changes values where they are, without a copy. The GPU must not be working with them.
     func withContents<T: ConvertibleFromBytes & ConvertibleToBytes, Result>(of array: GPUArray<T>, _ body: (inout MutableSpan<T>) -> Result) throws(GPUError) -> Result
+    /// A file as an array that can only be read. Nothing is copied: parts of it come into memory when somebody looks at them, and the system can let go of them again.
+    func makeArray(mapping path: String) throws(GPUError) -> GPUArray<UInt8>
     /// Gives an array back, or all that it is a part of. If the GPU still works with it, this happens as soon as it doesn't.
     func release<T>(_ array: GPUArray<T>)
 
@@ -105,6 +107,8 @@ public protocol GPUCommands {
     func kernel(of shader: Shader) throws(GPUError) -> GPUKernel
     /// Whether shaders are to tell of an index that there isn't.
     var tellsMistakes: Bool { get }
+    /// Whether ``GPUWork/multiply(_:_:into:rows:inner:columns:matrices:)`` is the best way to multiply.
+    var hasProducts: Bool { get }
 }
 /// Takes down what one pass draws.
 public protocol GPUDrawing {
@@ -117,6 +121,7 @@ public protocol GPUDrawing {
 }
 
 extension GPUCommands {
+    public var hasProducts: Bool { false }
     public func kernel(of shader: Shader) throws(GPUError) -> GPUKernel { throw .unavailable }
     public func room(byteCount: Int, stays: Bool) throws(GPUError) -> GPUArray<UInt8> { throw .unavailable }
     public var giveBack: (GPUArray<UInt8>) -> Void { { _ in } }

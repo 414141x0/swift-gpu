@@ -1,4 +1,5 @@
 import GPU
+import ShaderDialect
 import Shaders
 import Testing
 #if canImport(Metal)
@@ -37,6 +38,44 @@ struct PictureTests {
         })
         let out = try gpu.pixels(of: target)
         #expect(pixel(out, 0, 0, width: 4) == [255, 0, 0, 255] && pixel(out, 3, 1, width: 4) == [0, 255, 0, 255])
+    }
+
+    /// Where each pixel is in the picture, and where the map says that it is.
+    @Kernel struct Places {
+        let drawn: Texture<Float>, map: RateMap, out: Writes<SIMD4<Float>>, width: uint
+        func body(_ t: KernelInputs) {
+            let at = uint2(t.index % width, t.index / width), drawn = drawn.read(at), place = map.inPicture(drawn.zw)
+            // The last ones may lie outside of it, and nobody draws there.
+            let isInside = drawn.z > 0
+            out[t.own] = float4(drawn.xy - place, map.asDrawn(place) - float2(at) - 0.5) * float(isInside)
+        }
+    }
+    /// Paints where in the picture each pixel is.
+    @Drawing struct Where {
+        let size: float2
+        struct Corner: Varyings { var at = float2(); mutating func visit(_ v: inout VaryingVisitor) { v.straight(&at) } }
+        func corner(_ v: VertexInputs) -> (float4, Corner) { let at = float2(float(v.vertex & 1), float(v.vertex >> 1)) * 2; return (float4(at.x * 2 - 1, 1 - at.y * 2, 0, 1), Corner(at: at * size)) }
+        func pixel(_ p: FragmentInputs, _ c: Corner) -> float4 { float4(c.at, p.position.xy) }
+    }
+    @Test("Fewer pixels are drawn at the edge, and shaders know where they belong", arguments: ways)
+    func rates(_ metal4: Bool) async throws {
+        let gpu = try MetalDevice(metal4: metal4), map = try gpu.makeRateMap(width: 256, height: 128, [GPURates(across: [0.25, 1, 1, 0.25], down: [0.5, 1, 0.5])]), size = map.drawn[0]
+        #expect(size.x < 256); #expect(size.y < 128)
+        let paint = try gpu.makePipeline(Where.self, target: .rgba32Float, blending: .replace)
+        let small = try gpu.makeTexture(width: size.x, height: size.y, format: .rgba32Float), out = try gpu.makeArray(of: SIMD4<Float>.self, count: size.x * size.y), places = try gpu.makeKernel(Places.self)
+        var targets = GPUTargets(small, clearColor: .zero)
+        targets.rates = map
+        try await gpu.finish(gpu.submit { [targets] c throws(GPUError) in
+            try c.draw(into: targets) { d throws(GPUError) in try d.draw(paint(count: 3, size: [256, 128])) }
+            try c.run(places(count: size.x * size.y, drawn: small, map: map, out: out, width: UInt32(size.x)))
+        })
+        let wrong = try gpu.values(of: out, repeating: .zero)
+        #expect(wrong.allSatisfy { max(abs($0.x), abs($0.y)) < 0.02 && max(abs($0.z), abs($0.w)) < 0.02 })
+        targets.colors[0].texture = try gpu.makeTexture(width: 16, height: 16, format: .rgba32Float)
+        func draw() throws { try gpu.submit { [targets] c throws(GPUError) in try c.draw(into: targets) { d throws(GPUError) in d.clip(x: 0, y: 0, width: 1, height: 1) } } }
+        #expect(throws: GPUError.self) { try draw() }
+        gpu.release(map)
+        #expect(throws: GPUError.badHandle) { try draw() }
     }
 
     @Test("Draws go where others have left a number", arguments: ways)

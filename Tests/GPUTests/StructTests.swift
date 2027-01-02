@@ -160,4 +160,29 @@ import Testing
         try gpu.wait(for: gpu.submit { c throws(GPUError) in try c.draw(into: target, clearColor: .zero) { d throws(GPUError) in try d.draw(halves(colors: colors, border: 0.5)) } })
         #expect(try gpu.pixels(of: target) == [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255])
     }
+    @Test("A plan does the same with other memory, and with a plan within it") func replacing() async throws {
+        let gpu = try MetalDevice(reportsMistakes: true), n = 100, from: [[Float]] = [0, 1000, 2000].map { k in [Int](0..<n).map { Float($0 + k) } }, x = try from.map { try gpu.makeArray($0) }, y = try [0, 1, 2].map { _ in try gpu.makeArray(of: Float.self, count: n) }
+        var all: GPUPlan?
+        for round in 0..<2 {
+            try await gpu.perform { work throws(GPUError) in
+                if all == nil {
+                    all = try work.plan { work throws(GPUError) in
+                        // Twice as much, and then one more, in the second half only. What is between both is nobody's.
+                        let one = try work.plan { work throws(GPUError) in
+                            let between = try work.scratch(of: Float.self, count: n)
+                            try work.run(count: n) { t in let x = t.reads(x[0]), y = t.writes(between); y[t.own] = x[t.index] * 2 }
+                            try work.run(count: n / 2) { t in let x = t.reads(between[(n / 2)...]), y = t.writes(y[0][(n / 2)...]); y[t.own] = x[t.index] + 1 }
+                        }
+                        for k in 0..<3 { var other = GPUReplacements(); if k > 0 { other.put(x[k], for: x[0]); other.put(y[k], for: y[0]) }; try work.run(one, replacing: other) }
+                    }
+                    #expect(all?.count == 6)
+                }
+                // Room that was given back would be used for this.
+                let other = try work.scratch(of: Float.self, count: n)
+                try work.run(count: n) { t in let y = t.writes(other); y[t.own] = -1 }
+                try work.run(all!)
+            }
+            for k in 0..<3 { #expect(try Array(gpu.values(of: y[k])[(n / 2)...]) == from[k][(n / 2)...].map { $0 * 2 + 1 }, "\(round)") }
+        }
+    }
 }

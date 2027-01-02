@@ -57,6 +57,12 @@ public struct GPUThread: ~Copyable {
     public mutating func use<A: GPUArgument, T>(_ x: A.Given, as type: A.Type = A.self, of a: GPUArray<T>, writes: Bool) -> A { access.use(x, of: a, writes: writes); return inputs.next() }
 }
 
+extension GPUThread {
+    /// Writes a job down that nobody will do, to find out what it is going to ask for.
+    public static func rehearse(group: Int = 0, _ body: (inout GPUThread) -> Void) {
+        _ = Shader.kernel("rehearsal", group: group, tells: false) { inputs in var t = GPUThread(inputs); body(&t) }
+    }
+}
 extension GPUWork {
     /// A job that is written down right where it is given.
     ///

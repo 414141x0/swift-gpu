@@ -102,7 +102,7 @@ final class Lane {
 
 /// What a pass draws into, for either way.
 struct Targets {
-    let colors: [(texture: any MTLTexture, resolve: (any MTLTexture)?, clear: SIMD4<Float>?)], depth: (texture: any MTLTexture, hasStencil: Bool)?, clearDepth: Float?, clearStencil: UInt8?, tile: GPUTile?
+    let colors: [(texture: any MTLTexture, resolve: (any MTLTexture)?, clear: SIMD4<Float>?)], depth: (texture: any MTLTexture, hasStencil: Bool)?, clearDepth: Float?, clearStencil: UInt8?, tile: GPUTile?, rates: (any MTLRasterizationRateMap)?
 
     /// Writes it down for a pass, whichever kind of description that is.
     func describe(_ all: MTLRenderPassColorAttachmentDescriptorArray, _ depth: MTLRenderPassDepthAttachmentDescriptor?, _ stencil: MTLRenderPassStencilAttachmentDescriptor?) {
@@ -152,7 +152,7 @@ final class NewSheet: Sheet {
 
     init?(_ queue: any MTL4CommandQueue) {
         let d = MTL4ArgumentTableDescriptor()
-        d.maxBufferBindCount = 2
+        d.maxBufferBindCount = 3
         guard let b = queue.device.makeCommandBuffer(), let a = queue.device.makeCommandAllocator(), let t = try? queue.device.makeArgumentTable(descriptor: d) else { return nil }
         self.queue = queue; buffer = b; allocator = a; table = t
     }
@@ -178,7 +178,7 @@ final class NewSheet: Sheet {
         if kernel === k, let opened { return opened }
         let e = metal4_jobs(try open())
         e.setComputePipelineState(k.state)
-        if let report = k.program.report { table.setAddress(report.address, index: 1) }
+        for o in k.program.others { table.setAddress(o.place.address, index: o.number) }
         opened = e; kernel = k; hasWork = true
         return e
     }
@@ -208,6 +208,7 @@ final class NewSheet: Sheet {
         end()
         let d = MTL4RenderPassDescriptor()
         targets.describe(d.colorAttachments, d.depthAttachment, d.stencilAttachment)
+        if let r = targets.rates { d.rasterizationRateMap = r }
         if let t = targets.tile { d.tileWidth = t.width; d.tileHeight = t.height; d.imageblockSampleLength = t.bytesPerPixel; d.threadgroupMemoryLength = t.rooms.reduce(0, +) }
         guard let e = buffer.makeRenderCommandEncoder(descriptor: d) else { throw .failed }
         // Pixels wait for the pixels before them, but corners don't, so that two passes can overlap.
@@ -218,7 +219,7 @@ final class NewSheet: Sheet {
         targets.tile?.layOut(for: metal4_draws(e))
         return metal4_draws(e)
     }
-    func give(_ p: Pipeline, _ offset: Int, in page: Place) { table.setAddress(page.address + UInt64(offset), index: 0); if let report = p.program.report { table.setAddress(report.address, index: 1) } }
+    func give(_ p: Pipeline, _ offset: Int, in page: Place) { table.setAddress(page.address + UInt64(offset), index: 0); for o in p.program.others { table.setAddress(o.place.address, index: o.number) } }
     func draw(_ shape: MTLPrimitiveType, as found: Place) { drawing?.drawPrimitives(primitiveType: shape, indirectBuffer: found.address) }
     func draw(_ shape: MTLPrimitiveType, _ indices: Place, _ type: MTLIndexType, count: Int, instances: Int) {
         drawing?.drawIndexedPrimitives(primitiveType: shape, indexCount: count, indexType: type, indexBuffer: indices.address, indexBufferLength: count * (type == .uint16 ? 2 : 4), instanceCount: instances)
@@ -268,7 +269,7 @@ final class OldSheet: Sheet {
         let e = try open()
         if kernel !== k {
             e.setComputePipelineState(k.state)
-            if let report = k.program.report { e.setBuffer(report.buffer, offset: report.offset, index: 1) }
+            for o in k.program.others { e.setBuffer(o.place.buffer, offset: o.place.offset, index: o.number) }
             kernel = k
         }
         if last === page.buffer { e.setBufferOffset(page.offset + offset, index: 0) } else { e.setBuffer(page.buffer, offset: page.offset + offset, index: 0); last = page.buffer }
@@ -300,6 +301,7 @@ final class OldSheet: Sheet {
         end()
         let d = MTLRenderPassDescriptor()
         targets.describe(d.colorAttachments, d.depthAttachment, d.stencilAttachment)
+        if let r = targets.rates { d.rasterizationRateMap = r }
         #if !targetEnvironment(simulator)
         if let t = targets.tile { d.tileWidth = t.width; d.tileHeight = t.height; d.imageblockSampleLength = t.bytesPerPixel; d.threadgroupMemoryLength = t.rooms.reduce(0, +) }
         #endif
@@ -322,7 +324,7 @@ final class OldSheet: Sheet {
             e.setFragmentBuffer(b, offset: offset, index: i)
         }
         set(page.buffer, page.offset + offset, 0)
-        if let report = pipeline.program.report { set(report.buffer, report.offset, 1) }
+        for o in pipeline.program.others { set(o.place.buffer, o.place.offset, o.number) }
     }
     func draw(_ shape: MTLPrimitiveType, as found: Place) { drawing?.drawPrimitives(type: shape, indirectBuffer: found.buffer, indirectBufferOffset: found.offset) }
     func draw(_ shape: MTLPrimitiveType, _ indices: Place, _ type: MTLIndexType, count: Int, instances: Int) {

@@ -28,6 +28,7 @@ What can be written in shaders, and how it gets to the GPU without any other lan
 | `GPURays` | shapes and scenes that rays ask |
 | `GPUTensors` | memory with several indices |
 | `GPULists` | draws and jobs that shaders write |
+| `GPUOnCPU` | `CPUDevice`, which runs the same shaders on the cores of the processor |
 
 All but `GPUMetal` work in Embedded Swift, and none of them is unsafe. Products of matrices and what else nets are made of are in [swift-tensors](https://github.com/414141x0/swift-tensors).
 
@@ -78,6 +79,17 @@ So there are three ways to a job. Start with the first:
 
 `work.scratch(of: Float.self, count: n)` is room for what one job leaves for the next. Nobody has to give it back.
 
+Things that are alike share a plan. It is written down for the first of them, and the others only say whose memory takes the place of which:
+
+```swift
+let layer = try work.plan { work throws(GPUError) in try run(layers[0], &work) }
+for l in layers {
+    var other = GPUReplacements()
+    other.put(l.weights, for: layers[0].weights)
+    try work.run(layer, replacing: other)
+}
+```
+
 ## Work that orders itself
 
 Give memory an owner. What a job reads and writes is in the types of its shader, so the order follows, and so does what may run at the same time:
@@ -113,6 +125,20 @@ try gpu.submit(on: .first, after: [index]) { … }        // this one needs what
 
 Behind a job of 22 ms, a short one in the same queue takes 22 ms, and in another one 0.4 ms.
 
+`gpu.start { work in … }` is `perform` without the waiting, and returns a ticket. With two of them on their way, the GPU has the next one before it is done with the first.
+
+## Memory that is there already
+
+Nothing is copied in either case:
+
+```swift
+let weights = try gpu.makeArray(mapping: "/path/to/file")                 // comes into memory where somebody looks at it
+let (light, row) = try gpu.makeArray(sharing: frame, plane: 0)            // an IOSurface: a frame of a film, or of the camera
+let picture = GPUTensor(light, shape: [height, width], strides: [row, 1]) // and as a tensor
+```
+
+What a job writes into the second one is in the surface, for everybody who has it. While a job works on it, nobody else should.
+
 ## Pictures
 
 ```swift
@@ -139,6 +165,7 @@ What more there is, you add where you need it:
 | --- | --- |
 | Textures | `GPUTextureDescriptor`: smaller levels, layers, cubes, volumes, several samples, 16 formats, and where they are kept (`.shared`, `.gpuOnly`, `.passOnly`) |
 | Passes | `GPUTargets`: several textures at once, depth and stencil, samples that become a smooth picture (`resolve:`) |
+| Fewer pixels at the edge | `gpu.makeRateMap(width:height:_:)` says how many are drawn where, `targets.rates = map` draws so, and a shader that gets the map as a `RateMap` finds each place again |
 | Draws | indices, triangles, lines and points, `depth: .closest`, a `GPUStencil`, culling, clipping, viewports. None of it is a part of the pipeline |
 | Pipelines | how colours come together, and meshes instead of corners |
 | Samplers | `gpu.makeSampler(…)` is a value like any other: put it among the arguments |
@@ -172,7 +199,7 @@ try await gpu.perform { work throws(GPUError) in
 }
 ```
 
-Triangles, boxes and curves, things that move while a picture is taken, and scenes of scenes. A shader can write the instances, and how many there are. `refit` is for shapes that only change a little. `rayShape` makes the result as small as it gets, which `makeRayShape` leaves to you.
+Triangles, boxes and curves, things that move while a picture is taken, and scenes of scenes. A ray with a closure is asked about what moves as well, in jobs and in pictures. If something has triangles and curves that both move, each gets a shape of its own. A shader can write the instances, and how many there are. `refit` is for shapes that only change a little. `rayShape` makes the result as small as it gets, which `makeRayShape` leaves to you.
 
 ## On the chip
 
@@ -216,6 +243,27 @@ Each can also take down its jobs in a submission of yours (`recordScan(into:…)
 | Totals of three million | 0.28 ms | 0.77 ms |
 | Finding in a million | 0.21 ms | 1.4 ms |
 
+## Without a GPU
+
+```swift
+import GPUOnCPU
+
+let device = CPUDevice()
+try device.submit { c throws(GPUError) in try c.run(scale(count: n, from: from, to: to, factor: 2)) }
+```
+
+`CPUDevice` is a `GPUDevice` like any other: for machines without a GPU that one may use, and for tests. It takes arrays and kernels with all that they can do, groups and SIMD groups of 32 threads too, and answers as the GPU does. Textures, pictures, rays and lists throw an error. A shader becomes a list of steps there, each core does them for 32 threads at once, and nothing is compiled. Products of matrices go to the matrix unit of the processor, with [swift-simd](https://github.com/414141x0/swift-simd). On an M4 Pro:
+
+| | GPU | 12 cores |
+| --- | ---: | ---: |
+| 4 million numbers, scaled | 0.18 ms | 0.6 to 0.9 ms |
+| `exp` of 4 million numbers | | 1.1 ms |
+| 1024 × 1024 times the same | 0.4 ms | 1.2 to 1.5 ms |
+
+Before M4 and A18, Apple's processors have a matrix unit that Apple never described. It is left alone unless your own package asks for it: `.package(url: "https://github.com/414141x0/swift-simd.git", …, traits: ["AMX"])`.
+
+Running our tests on both found a mistake in the GPU's compiler: see [swift-shaders](https://github.com/414141x0/swift-shaders#good-to-know).
+
 ## Looking for mistakes
 
 `MetalDevice(reportsMistakes: true)` throws an error for an index that is too large. And with `MetalDevice(notes: { line, shader in print(shader, line) })`, shaders can write lines:
@@ -240,15 +288,15 @@ So use it for what ends up on the screen anyway, and for a lot of work on many m
 
 Metal 4 is used wherever it is there (`isMetal4`). It takes down jobs that run at the same time a little faster than Metal did before, and jobs that wait for each other a little slower, because each wait is a call of its own. `MetalDevice(metal4: false)` is the other way.
 
-Networks that are Core ML packages run on the same GPU, but not through this package. Pictures with a rate that differs from place to place, and textures of which only parts are in memory, can't be made here yet, though shaders can read the latter.
+Networks that are Core ML packages run on the same GPU, but not through this package. Textures of which only parts are in memory can't be made here yet, though shaders can read them.
 
 In simulators there is no Metal 4 and there are no rays, and shaders can't find textures by themselves: they are bound by the order in which they are among the arguments, samplers have to be made in the shader, and textures can't be picked from an array in memory. Another GPU is a class that implements `GPUDevice`, and makes its own code of a shader's `program`.
 
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.0"))
-.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.0"))
+.package(url: "https://github.com/414141x0/swift-gpu.git", .upToNextMinor(from: "0.8.1"))
+.package(url: "https://github.com/414141x0/swift-shaders.git", .upToNextMinor(from: "0.2.1"))
 ```
 
 and `.product(name: "GPU", package: "swift-gpu")`, `"GPUMetal"`, and `"Shaders"` and `"ShaderDialect"` from swift-shaders to the target. Needs Swift 6.4 and macOS, iOS, tvOS or visionOS 27. `Tools/audit.sh` compiles all but `GPUMetal` as Embedded Swift, and makes sure that what must not compile doesn't.

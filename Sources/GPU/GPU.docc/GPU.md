@@ -39,7 +39,7 @@ Written where it is needed, with ``GPUWork/run(count:group:precise:named:_:)``. 
 
 ### Other modules
 
-`GPURays` has shapes and scenes for rays, `GPUTensors` has memory with several indices, and `GPULists` has draws and jobs that shaders write. A device says what it can do by the protocols that it conforms to: ``GPUTileDevice``, and those of these modules.
+`GPURays` has shapes and scenes for rays, `GPUTensors` has memory with several indices, and `GPULists` has draws and jobs that shaders write. `GPUOnCPU` has a device that runs kernels on the cores of the processor. A device says what it can do by the protocols that it conforms to: ``GPUTileDevice``, and those of these modules.
 
 ## Topics
 
@@ -64,6 +64,7 @@ Written where it is needed, with ``GPUWork/run(count:group:precise:named:_:)``. 
 - ``GPUOwnedJob``
 - ``GPUThread``
 - ``GPUPlan``
+- ``GPUReplacements``
 
 ### Pictures
 
@@ -73,6 +74,9 @@ Written where it is needed, with ``GPUWork/run(count:group:precise:named:_:)``. 
 - ``GPUSamplerDescriptor``
 - ``GPUSampler``
 - ``GPUTargets``
+- ``GPURates``
+- ``GPURateMap``
+- ``GPURateDevice``
 
 ### On the chip
 
@@ -113,6 +117,7 @@ Written where it is needed, with ``GPUWork/run(count:group:precise:named:_:)``. 
 
 ### What others are made of
 
+- ``GPUMatrices``
 - ``GPUScanPipeline``
 - ``GPUMonoid``
 - ``GPUCompactPipeline``
